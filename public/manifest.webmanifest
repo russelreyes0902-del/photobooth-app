@@ -1,0 +1,10 @@
+{
+  "name": "RetroBooth Studio",
+  "short_name": "RetroBooth",
+  "description": "Local single-device 4-Cut Photobooth, Studio Editor & Print Lab",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0b0e",
+  "theme_color": "#0a0b0e",
+  "orientation": "any"
+}

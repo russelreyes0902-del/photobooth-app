@@ -15,6 +15,9 @@ import {
   ZoomIn,
 } from 'lucide-react';
 
+import { countCapturedPhotos } from '../utils/captureSession.js';
+import { validateUploadedImageFile, createTrackedObjectUrl, revokeTrackedUrl } from '../utils/mediaManager.js';
+
 export default function PhotoReviewModal({
   isOpen,
   onClose,
@@ -28,12 +31,13 @@ export default function PhotoReviewModal({
 }) {
   const [selectedSlot, setSelectedSlot] = useState(0);
   const [isRetaking, setIsRetaking] = useState(false);
+  const [uploadError, setUploadError] = useState(null);
   const [dragOverSlot, setDragOverSlot] = useState(null);
   const dragSourceRef = useRef(null);
 
   if (!isOpen) return null;
 
-  const filledCount = photos.filter(Boolean).length;
+  const filledCount = countCapturedPhotos(photos);
   const hasEmptySlots = filledCount < captureCount;
 
   const handleRetake = async (slotIndex) => {
@@ -47,50 +51,38 @@ export default function PhotoReviewModal({
     }
   };
 
-  const handleFileUpload = (slotIndex, e) => {
+  const handleFileUpload = async (slotIndex, e) => {
+    setUploadError(null);
     try {
       const file = e.target.files?.[0];
       if (!file) return;
 
-      // Create image to get actual dimensions
-      const img = new Image();
-      const objectUrl = URL.createObjectURL(file);
-      img.onload = () => {
-        if (onReplaceShot) {
-          onReplaceShot(slotIndex, {
-            id: `photo_upload_${Date.now()}`,
-            slotIndex,
-            dataUrl: objectUrl,
-            blob: file,
-            width: img.naturalWidth || img.width || 1280,
-            height: img.naturalHeight || img.height || 960,
-            mimeType: file.type || 'image/jpeg',
-            captureMethod: 'file-upload',
-            timestamp: Date.now(),
-          });
-        }
-      };
-      img.onerror = () => {
-        // Fallback: use FileReader for data URL
-        const reader = new FileReader();
-        reader.onload = (event) => {
-          if (event.target?.result && onReplaceShot) {
-            onReplaceShot(slotIndex, {
-              id: `photo_upload_${Date.now()}`,
-              slotIndex,
-              dataUrl: event.target.result,
-              width: 1280,
-              height: 960,
-              captureMethod: 'file-upload',
-              timestamp: Date.now(),
-            });
-          }
-        };
-        reader.readAsDataURL(file);
-      };
-      img.src = objectUrl;
+      const validation = await validateUploadedImageFile(file, { maxSizeBytes: 25 * 1024 * 1024 });
+      if (!validation.valid) {
+        setUploadError(validation.error);
+        setTimeout(() => setUploadError(null), 3500);
+        return;
+      }
+
+      if (validation.objectUrl) revokeTrackedUrl(validation.objectUrl);
+      const trackedUrl = createTrackedObjectUrl(file, 'uploaded-photo');
+
+      if (onReplaceShot) {
+        onReplaceShot(slotIndex, {
+          id: `photo_upload_${Date.now()}`,
+          slotIndex,
+          dataUrl: trackedUrl,
+          blob: file,
+          width: validation.width,
+          height: validation.height,
+          mimeType: validation.mimeType,
+          captureMethod: 'file-upload',
+          timestamp: Date.now(),
+        });
+      }
     } catch (err) {
       console.warn('Photo file replace error:', err);
+      setUploadError('Could not load selected image file.');
     }
   };
 
@@ -165,6 +157,11 @@ export default function PhotoReviewModal({
           
           {/* Main Large View of Selected Slot */}
           <div className="flex-1 bg-black flex flex-col items-center justify-center p-4 relative overflow-hidden">
+            {uploadError && (
+              <div className="absolute top-4 z-30 px-3 py-1.5 rounded-xl bg-rose-600/95 text-white text-xs font-bold shadow-lg">
+                {uploadError}
+              </div>
+            )}
             {activePhoto?.dataUrl ? (
               <>
                 <img

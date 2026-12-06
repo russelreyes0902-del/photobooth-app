@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateCoverCrop, calculateViewfinderCrop, generateCutoutSlots } from '../src/utils/geometry.js';
+import {
+  calculateCoverCrop,
+  calculateViewfinderCrop,
+  resolveViewfinderAspectRatio,
+  generateCutoutSlots,
+} from '../src/utils/geometry.js';
 
 test('calculateCoverCrop: source wider than target crops horizontally', () => {
   // Source 1920x1080 (16:9 = 1.777), Target 600x600 (1:1 = 1.0)
@@ -81,6 +86,49 @@ test('calculateViewfinderCrop: 1.38x scale centers optical crop', () => {
   assert.ok(crop.sh < 720);
   assert.equal(Math.round(crop.sx * 2 + crop.sw), 1280);
   assert.equal(Math.round(crop.sy * 2 + crop.sh), 720);
+});
+
+test('iPad Landscape Regression: portrait stream in landscape viewfinder captures LANDSCAPE output', () => {
+  // Simulate iPad in landscape (1180x820) with viewfinder box 780x540 (aspect ~1.444)
+  // while iPadOS Safari delivers a portrait camera track (1080x1920)
+  const targetAspect = resolveViewfinderAspectRatio({
+    clientWidth: 780,
+    clientHeight: 540,
+    viewportWidth: 1180,
+    viewportHeight: 820,
+  });
+  assert.ok(targetAspect > 1.4, 'Viewfinder aspect must be landscape');
+
+  const crop1x = calculateViewfinderCrop(1080, 1920, 1.38, targetAspect);
+  assert.ok(crop1x.outputWidth > crop1x.outputHeight, 'Output photo must be landscape (width > height)');
+  assert.equal(crop1x.outputWidth, 1080);
+  assert.equal(crop1x.outputHeight, 748);
+  assert.ok(crop1x.sw > crop1x.sh, 'Source crop must also be landscape');
+  assert.ok(crop1x.sy > 0 && crop1x.sy + crop1x.sh < 1920);
+
+  // Even when a narrow split view temporarily squeezes clientWidth < clientHeight inside landscape iPad
+  const squeezedAspect = resolveViewfinderAspectRatio({
+    clientWidth: 480,
+    clientHeight: 560,
+    viewportWidth: 1024,
+    viewportHeight: 768,
+  });
+  assert.equal(squeezedAspect, 4 / 3, 'Landscape iPad must enforce 4:3 landscape ratio even if box squeezes');
+});
+
+test('Portrait Phone: landscape stream in portrait viewfinder captures PORTRAIT output', () => {
+  const portraitAspect = resolveViewfinderAspectRatio({
+    clientWidth: 375,
+    clientHeight: 500,
+    viewportWidth: 390,
+    viewportHeight: 844,
+  });
+  assert.equal(portraitAspect, 0.75);
+
+  const crop = calculateViewfinderCrop(1920, 1080, 1.0, portraitAspect);
+  assert.ok(crop.outputWidth < crop.outputHeight, 'Portrait phone must output portrait dimensions');
+  assert.equal(crop.outputWidth, 810);
+  assert.equal(crop.outputHeight, 1080);
 });
 
 test('generateCutoutSlots: generates requested slot counts and valid geometries', () => {

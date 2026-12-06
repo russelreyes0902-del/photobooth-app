@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Camera, 
   FlipHorizontal, 
@@ -15,18 +15,62 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { getFilterById } from '../utils/filters';
+import { getFilterById } from '../utils/filters.js';
+import { calculateViewfinderCrop, resolveViewfinderAspectRatio } from '../utils/geometry.js';
 
 export default function CameraViewfinder({
   camera,
   activeFilterId,
   onStartBurst,
   onManualCapture,
+  photos = [],
   photosCount = 0,
 }) {
   const [showGrid, setShowGrid] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
+  const [constrainLandscapeBox, setConstrainLandscapeBox] = useState(false);
+  const [videoDims, setVideoDims] = useState({ width: 0, height: 0 });
+  const viewfinderBoxRef = useRef(null);
   const activeFilter = getFilterById(activeFilterId);
+
+  // Sync landscape framing box check & live output dimensions
+  const syncViewfinderGeometry = useCallback(() => {
+    const box = viewfinderBoxRef.current;
+    const vid = camera.videoRef.current;
+    if (box && typeof window !== 'undefined') {
+      const isLandscapeScreen = window.innerWidth > window.innerHeight;
+      const boxW = box.clientWidth;
+      const boxH = box.clientHeight;
+      setConstrainLandscapeBox(Boolean(isLandscapeScreen && boxW > 0 && boxH > 0 && boxW < boxH));
+    }
+    if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+      const targetAspect = resolveViewfinderAspectRatio({
+        clientWidth: vid.clientWidth || 0,
+        clientHeight: vid.clientHeight || 0,
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
+        viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+      });
+      const crop = calculateViewfinderCrop(vid.videoWidth, vid.videoHeight, camera.lensZoomScale, targetAspect);
+      setVideoDims({ width: crop.outputWidth, height: crop.outputHeight });
+    }
+  }, [camera.videoRef, camera.lensZoomScale]);
+
+  useEffect(() => {
+    syncViewfinderGeometry();
+    const box = viewfinderBoxRef.current;
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && box) {
+      ro = new ResizeObserver(syncViewfinderGeometry);
+      ro.observe(box);
+    }
+    window.addEventListener('resize', syncViewfinderGeometry);
+    window.addEventListener('orientationchange', syncViewfinderGeometry);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', syncViewfinderGeometry);
+      window.removeEventListener('orientationchange', syncViewfinderGeometry);
+    };
+  }, [syncViewfinderGeometry, camera.stream]);
 
   // Directly bind stream to video element whenever stream updates
   useEffect(() => {
@@ -109,8 +153,8 @@ export default function CameraViewfinder({
     } catch (e) {}
   };
 
-  const videoW = camera.videoRef.current?.videoWidth;
-  const videoH = camera.videoRef.current?.videoHeight;
+  const videoW = videoDims.width || camera.videoRef.current?.videoWidth;
+  const videoH = videoDims.height || camera.videoRef.current?.videoHeight;
   const resolutionText = videoW && videoH ? `${videoW}×${videoH}` : null;
 
   return (
@@ -315,7 +359,10 @@ export default function CameraViewfinder({
       {/* ============================================================ */}
       {/* VIDEO VIEWFINDER AREA */}
       {/* ============================================================ */}
-      <div className="relative w-full h-full flex items-center justify-center overflow-hidden bg-studio-950">
+      <div
+        ref={viewfinderBoxRef}
+        className="relative w-full h-full flex items-center justify-center overflow-hidden bg-studio-950"
+      >
         
         {/* Permission Denied or Loading State */}
         {!camera.hasPermission && (
@@ -369,38 +416,46 @@ export default function CameraViewfinder({
           </div>
         )}
 
-        {/* Video Element */}
-        <video
-          ref={camera.videoRef}
-          playsInline
-          muted
-          autoPlay
-          onLoadedMetadata={(e) => {
-            try {
-              e.target.play().catch(() => {});
-            } catch (err) {}
-          }}
-          className="w-full h-full object-cover transition-transform duration-300 ease-out"
-          style={{
-            transform: getTransformStyle(),
-            filter: activeFilter.cssFilter,
-          }}
-        />
+        {/* Video Element & Matched Grid Frame */}
+        <div
+          className={`relative overflow-hidden ${
+            constrainLandscapeBox ? 'w-full max-h-full aspect-[4/3]' : 'w-full h-full'
+          }`}
+        >
+          <video
+            ref={camera.videoRef}
+            playsInline
+            muted
+            autoPlay
+            onLoadedMetadata={(e) => {
+              try {
+                e.target.play().catch(() => {});
+                syncViewfinderGeometry();
+              } catch (err) {}
+            }}
+            onResize={syncViewfinderGeometry}
+            className="w-full h-full object-cover transition-transform duration-300 ease-out"
+            style={{
+              transform: getTransformStyle(),
+              filter: activeFilter.cssFilter,
+            }}
+          />
 
-        {/* Photobooth Rule of Thirds Composition Grid */}
-        {showGrid && camera.hasPermission && (
-          <div className="absolute inset-0 pointer-events-none grid grid-cols-3 grid-rows-3 z-10 opacity-30">
-            <div className="border-r border-b border-white/40" />
-            <div className="border-r border-b border-white/40" />
-            <div className="border-b border-white/40" />
-            <div className="border-r border-b border-white/40" />
-            <div className="border-r border-b border-white/40" />
-            <div className="border-b border-white/40" />
-            <div className="border-r border-b border-white/40" />
-            <div className="border-r border-b border-white/40" />
-            <div />
-          </div>
-        )}
+          {/* Photobooth Rule of Thirds Composition Grid */}
+          {showGrid && camera.hasPermission && (
+            <div className="absolute inset-0 pointer-events-none grid grid-cols-3 grid-rows-3 z-10 opacity-30">
+              <div className="border-r border-b border-white/40" />
+              <div className="border-r border-b border-white/40" />
+              <div className="border-b border-white/40" />
+              <div className="border-r border-b border-white/40" />
+              <div className="border-r border-b border-white/40" />
+              <div className="border-b border-white/40" />
+              <div className="border-r border-b border-white/40" />
+              <div className="border-r border-b border-white/40" />
+              <div />
+            </div>
+          )}
+        </div>
 
         {/* SCREEN FLASH EFFECT OVERLAY */}
         {camera.isFlashing && (
@@ -443,25 +498,27 @@ export default function CameraViewfinder({
           </div>
         )}
 
-        {/* 0.5x vs 1x FRAMING TOGGLE PILL: Clear wide-angle framing toggle */}
+        {/* FRAMING TOGGLE PILL: Clearly distinguishes hardware ultra-wide/zoom vs digital framing crop */}
         <div className="absolute bottom-24 z-30 flex items-center justify-center pointer-events-auto">
           <div className="flex items-center gap-1 p-1 bg-black/60 backdrop-blur-md rounded-full border border-white/15 shadow-xl">
             <button
               onClick={() => {
                 try { camera.setLensMode('0.5x'); } catch (e) {}
               }}
+              title={camera.hasHardwareUltraWide ? 'Switch to hardware ultra-wide lens' : 'Full uncropped sensor field of view'}
               className={`px-3 py-1 rounded-full text-xs font-bold transition-all ${
                 camera.lensMode === '0.5x'
                   ? 'bg-amber-400 text-black shadow-md'
                   : 'text-white/80 hover:text-white'
               }`}
             >
-              0.5x Wide
+              {camera.hasHardwareUltraWide ? '0.5x Lens' : 'Wide FOV'}
             </button>
             <button
               onClick={() => {
                 try { camera.setLensMode('1x'); } catch (e) {}
               }}
+              title={camera.hasNativeZoomSupport ? 'Standard optical zoom framing' : 'Standard portrait framing (1.38x crop)'}
               className={`px-3 py-1 rounded-full text-xs font-bold transition-all ${
                 camera.lensMode === '1x'
                   ? 'bg-amber-400 text-black shadow-md'
@@ -483,16 +540,21 @@ export default function CameraViewfinder({
         <div className="w-24 flex flex-col items-start">
           <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Captured</span>
           <div className="flex items-center gap-1.5 mt-1 flex-wrap max-w-[90px]">
-            {Array.from({ length: camera.captureCount }).map((_, idx) => (
-              <div
-                key={idx}
-                className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${
-                  idx < photosCount
-                    ? 'bg-rose-500 scale-110 shadow-[0_0_8px_rgba(244,63,94,0.6)]'
-                    : 'bg-white/20'
-                }`}
-              />
-            ))}
+            {Array.from({ length: camera.captureCount }).map((_, idx) => {
+              const isFilled = Array.isArray(photos) && photos.length > 0
+                ? Boolean(photos[idx] && !photos[idx].isMissingMedia)
+                : idx < photosCount;
+              return (
+                <div
+                  key={idx}
+                  className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${
+                    isFilled
+                      ? 'bg-rose-500 scale-110 shadow-[0_0_8px_rgba(244,63,94,0.6)]'
+                      : 'bg-white/20'
+                  }`}
+                />
+              );
+            })}
           </div>
         </div>
 

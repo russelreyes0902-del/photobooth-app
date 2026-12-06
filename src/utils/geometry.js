@@ -1,11 +1,93 @@
 /**
- * Unified geometry, crop, and layout calculation utilities for RetroBooth Studio.
- * Ensures consistent rendering across viewfinder, capture, canvas preview, and final export.
+ * Unified geometry, crop, rotation, and layout calculation utilities for RetroBooth Studio.
+ * Ensures mathematically exact, distortion-free rendering across viewfinder, canvas preview,
+ * GIF export, video export, and print layouts.
  */
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+/**
+ * Computes exact unrotated source crop `(sx, sy, sw, sh)` in source pixel coordinates
+ * plus destination draw rectangle `(drawWidth, drawHeight)` in rotated local context space.
+ *
+ * Prevents out-of-bounds source reads and aspect distortion for ANY rotation (0, 90, 180, 270, arbitrary)
+ * and mirroring state.
+ */
+export function calculateRotatedDrawPlan({
+  sourceWidth,
+  sourceHeight,
+  targetWidth,
+  targetHeight,
+  zoom = 1.0,
+  panX = 0,
+  panY = 0,
+  rotate = 0,
+  mirror = false,
+}) {
+  const sw = Math.max(1, sourceWidth || 1);
+  const sh = Math.max(1, sourceHeight || 1);
+  const tw = Math.max(1, targetWidth || 1);
+  const th = Math.max(1, targetHeight || 1);
+
+  const normalizedRotate = ((rotate || 0) % 360 + 360) % 360;
+  const rad = (normalizedRotate * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+
+  // Size of axis-aligned unrotated rect needed in rotated space to completely cover tw x th
+  const localDestW = Math.max(1, tw * absCos + th * absSin);
+  const localDestH = Math.max(1, tw * absSin + th * absCos);
+
+  const localTargetRatio = localDestW / localDestH;
+  const sourceRatio = sw / sh;
+
+  let baseCropW, baseCropH;
+  if (sourceRatio > localTargetRatio) {
+    baseCropH = sh;
+    baseCropW = sh * localTargetRatio;
+  } else {
+    baseCropW = sw;
+    baseCropH = sw / localTargetRatio;
+  }
+
+  const safeZoom = Math.max(1.0, zoom || 1.0);
+  const cropW = clamp(baseCropW / safeZoom, 1, sw);
+  const cropH = clamp(baseCropH / safeZoom, 1, sh);
+
+  // Transform screen-space pan (panX, panY) into unrotated source coordinates
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const screenX = (panX || 0) * (mirror ? -1 : 1);
+  const screenY = panY || 0;
+
+  const localPanX = clamp(screenX * cos + screenY * sin, -1, 1);
+  const localPanY = clamp(-screenX * sin + screenY * cos, -1, 1);
+
+  const maxPanX = Math.max(0, (sw - cropW) / 2);
+  const maxPanY = Math.max(0, (sh - cropH) / 2);
+
+  const sx = clamp((sw - cropW) / 2 + localPanX * maxPanX, 0, Math.max(0, sw - cropW));
+  const sy = clamp((sh - cropH) / 2 + localPanY * maxPanY, 0, Math.max(0, sh - cropH));
+
+  return {
+    sx,
+    sy,
+    sw: cropW,
+    sh: cropH,
+    drawWidth: localDestW,
+    drawHeight: localDestH,
+    rotateDeg: normalizedRotate,
+    rotateRad: rad,
+    mirror: Boolean(mirror),
+  };
+}
 
 /**
  * Calculates source cropping rectangle to achieve 'cover' object-fit inside a target rectangle.
- * Supports pan offset (-1 to 1), zoom (>= 1.0), and rotation (in degrees).
+ * Preserves backward-compatible return properties while guaranteeing bounds strictly inside
+ * source dimensions.
  */
 export function calculateCoverCrop({
   sourceWidth,
@@ -13,73 +95,115 @@ export function calculateCoverCrop({
   targetWidth,
   targetHeight,
   zoom = 1.0,
-  panX = 0, // normalized offset -1 to +1
-  panY = 0, // normalized offset -1 to +1
-  rotate = 0, // 0, 90, 180, 270 degrees
+  panX = 0,
+  panY = 0,
+  rotate = 0,
+  mirror = false,
 }) {
   const sw = Math.max(1, sourceWidth || 1);
   const sh = Math.max(1, sourceHeight || 1);
-  const tw = Math.max(1, targetWidth || 1);
-  const th = Math.max(1, targetHeight || 1);
-
-  // If rotated 90 or 270 deg, effective source aspect ratio is inverted
-  const is90or270 = Math.abs(rotate % 180) === 90;
+  const is90or270 = Math.abs((rotate || 0) % 180) === 90;
   const effectiveSW = is90or270 ? sh : sw;
   const effectiveSH = is90or270 ? sw : sh;
 
-  const targetRatio = tw / th;
-  const sourceRatio = effectiveSW / effectiveSH;
-
-  let baseCropW, baseCropH;
-  if (sourceRatio > targetRatio) {
-    baseCropH = effectiveSH;
-    baseCropW = effectiveSH * targetRatio;
-  } else {
-    baseCropW = effectiveSW;
-    baseCropH = effectiveSW / targetRatio;
-  }
-
-  // Apply user zoom (cannot zoom out past cover)
-  const safeZoom = Math.max(1.0, zoom || 1.0);
-  const cropW = baseCropW / safeZoom;
-  const cropH = baseCropH / safeZoom;
-
-  // Maximum allowed pan offset in source coordinates
-  const maxPanX = Math.max(0, (effectiveSW - cropW) / 2);
-  const maxPanY = Math.max(0, (effectiveSH - cropH) / 2);
-
-  const clampedPanX = Math.max(-1, Math.min(1, panX || 0));
-  const clampedPanY = Math.max(-1, Math.min(1, panY || 0));
-
-  const centerSX = (effectiveSW - cropW) / 2 + clampedPanX * maxPanX;
-  const centerSY = (effectiveSH - cropH) / 2 + clampedPanY * maxPanY;
+  const plan = calculateRotatedDrawPlan({
+    sourceWidth: sw,
+    sourceHeight: sh,
+    targetWidth,
+    targetHeight,
+    zoom,
+    panX,
+    panY,
+    rotate,
+    mirror,
+  });
 
   return {
-    sx: Math.max(0, Math.min(effectiveSW - cropW, centerSX)),
-    sy: Math.max(0, Math.min(effectiveSH - cropH, centerSY)),
-    sw: cropW,
-    sh: cropH,
+    sx: plan.sx,
+    sy: plan.sy,
+    sw: plan.sw,
+    sh: plan.sh,
+    drawWidth: plan.drawWidth,
+    drawHeight: plan.drawHeight,
     effectiveSW,
     effectiveSH,
-    rotate: (rotate || 0) % 360,
+    rotate: plan.rotateDeg,
   };
 }
 
 /**
- * Calculates the viewfinder crop rectangle matching what the camera shows on screen.
- * Handles iPad 1.38x crop on 1x mode and 1.0x wide-angle on 0.5x mode.
+ * Resolves the active viewfinder display aspect ratio (`width / height`).
+ * Ensures a landscape device viewport never falls back to a portrait capture ratio.
  */
-export function calculateViewfinderCrop(videoW, videoH, lensZoomScale = 1.0) {
+export function resolveViewfinderAspectRatio({
+  clientWidth = 0,
+  clientHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+} = {}) {
+  const isLandscapeViewport = viewportWidth > 0 && viewportHeight > 0 && viewportWidth > viewportHeight;
+
+  if (clientWidth > 0 && clientHeight > 0) {
+    const raw = clientWidth / clientHeight;
+    if (isLandscapeViewport && raw < 1.0) {
+      return 4 / 3;
+    }
+    return raw;
+  }
+
+  if (viewportWidth > 0 && viewportHeight > 0) {
+    return isLandscapeViewport ? 4 / 3 : 3 / 4;
+  }
+
+  return null;
+}
+
+/**
+ * Calculates the viewfinder crop rectangle matching what the camera shows on screen.
+ * First matches `targetAspectRatio` (the CSS `object-cover` box shown in `<video>`),
+ * then applies `lensZoomScale` (e.g., 1.38x in 1x mode, 1.0x in Wide/0.5x mode).
+ * Returns even `outputWidth` and `outputHeight` in the matched orientation.
+ */
+export function calculateViewfinderCrop(videoW, videoH, lensZoomScale = 1.0, targetAspectRatio = null) {
   const vw = Math.max(1, videoW || 1280);
   const vh = Math.max(1, videoH || 720);
   const scale = Math.max(1.0, lensZoomScale || 1.0);
 
-  const sw = vw / scale;
-  const sh = vh / scale;
-  const sx = (vw - sw) / 2;
-  const sy = (vh - sh) / 2;
+  let coverW = vw;
+  let coverH = vh;
 
-  return { sx, sy, sw, sh, vw, vh, scale };
+  if (targetAspectRatio && Number.isFinite(targetAspectRatio) && targetAspectRatio > 0) {
+    const sourceRatio = vw / vh;
+    if (sourceRatio > targetAspectRatio) {
+      coverH = vh;
+      coverW = vh * targetAspectRatio;
+    } else {
+      coverW = vw;
+      coverH = vw / targetAspectRatio;
+    }
+  }
+
+  const sw = coverW / scale;
+  const sh = coverH / scale;
+  const sx = Math.max(0, (vw - sw) / 2);
+  const sy = Math.max(0, (vh - sh) / 2);
+
+  const outputWidth = Math.max(2, Math.round(coverW / 2) * 2);
+  const outputHeight = Math.max(2, Math.round(coverH / 2) * 2);
+
+  return {
+    sx,
+    sy,
+    sw,
+    sh,
+    coverW,
+    coverH,
+    outputWidth,
+    outputHeight,
+    vw,
+    vh,
+    scale,
+  };
 }
 
 /**
@@ -101,8 +225,7 @@ export function generateCutoutSlots({
   const availableW = baseWidth - paddingX * 2;
   const availableH = baseHeight - paddingY - footerHeight;
 
-  if (layout === 'grid' || count === 4 && layout === 'square') {
-    // 2 columns
+  if (layout === 'grid' || (count === 4 && layout === 'square')) {
     const cols = 2;
     const rows = Math.ceil(count / cols);
     const slotW = (availableW - gap * (cols - 1)) / cols;
@@ -120,26 +243,7 @@ export function generateCutoutSlots({
         radius,
       });
     }
-  } else if (count === 6 && layout === 'grid') {
-    const cols = 2;
-    const rows = 3;
-    const slotW = (availableW - gap * (cols - 1)) / cols;
-    const slotH = (availableH - gap * (rows - 1)) / rows;
-
-    for (let i = 0; i < count; i++) {
-      const col = i % cols;
-      const row = Math.floor(i / cols);
-      slots.push({
-        index: i,
-        x: Math.round(paddingX + col * (slotW + gap)),
-        y: Math.round(paddingY + row * (slotH + gap)),
-        width: Math.round(slotW),
-        height: Math.round(slotH),
-        radius,
-      });
-    }
   } else {
-    // Vertical strip (1, 2, 3, 4, or 6 stacked)
     const slotW = availableW;
     const slotH = (availableH - gap * (count - 1)) / count;
 

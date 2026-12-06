@@ -6,7 +6,6 @@ import {
   Crop, 
   Smile, 
   Type, 
-  Layers, 
   Undo2, 
   Redo2, 
   RotateCw, 
@@ -19,209 +18,287 @@ import {
   Palette, 
   Check,
   Search,
-  RotateCcw
+  RotateCcw,
+  AlertCircle,
+  Camera,
 } from 'lucide-react';
-import { FILTERS, FILTER_CATEGORIES, getFilterById } from '../utils/filters.js';
+import { FILTERS, FILTER_CATEGORIES } from '../utils/filters.js';
 import { PAPER_COLORS, PAPER_PATTERNS, BUILTIN_TEMPLATES, getTemplateById } from '../utils/templates.js';
-import { STICKER_LIBRARY, STICKER_CATEGORIES } from '../utils/stickers.js';
+import { STICKER_LIBRARY } from '../utils/stickers.js';
 import { renderPhotoStrip } from '../utils/canvasCompositor.js';
 import { saveProject } from '../utils/storage.js';
+import { countCapturedPhotos } from '../utils/captureSession.js';
+import {
+  createHistoryState,
+  pushHistorySnapshot,
+  undoHistory,
+  redoHistory,
+  canUndoHistory,
+  canRedoHistory,
+} from '../utils/historyManager.js';
+
+const DEFAULT_ADJUSTMENTS = {
+  brightness: 0,
+  contrast: 0,
+  saturation: 0,
+  exposure: 0,
+  temperature: 0,
+  tint: 0,
+  softGlow: 0,
+  grain: 0,
+  vignette: 0,
+};
+
+const DEFAULT_BORDERS = { width: 0, color: '#ffffff', radius: 14 };
 
 export default function StudioEditorModal({
   isOpen,
   onClose,
   initialProject = null,
+  projectId: propProjectId = null,
   photos = [],
+  sessionVideo = null,
   template: propTemplate,
   customTemplates = [],
   filterId: propFilterId = 'clean-original',
+  filterIntensity: propFilterIntensity = 100,
+  adjustments: propAdjustments = {},
+  photoTransforms: propPhotoTransforms = {},
   paperColor: propPaperColor = '#ffffff',
+  paperPattern: propPaperPattern = 'none',
+  borders: propBorders = DEFAULT_BORDERS,
+  stickers: propStickers = [],
+  texts: propTexts = [],
+  eventMeta: propEventMeta = null,
+  onApplyDesign,
   onOpenExport,
   onSaveToGallerySuccess,
 }) {
   const canvasRef = useRef(null);
 
-  // Active Tool Tab
   const [activeTab, setActiveTab] = useState('filters');
   const [filterCategory, setFilterCategory] = useState('all');
   const [filterSearch, setFilterSearch] = useState('');
 
-  // Core Design State
+  // Project identity & Design State
+  const [activeProjectId, setActiveProjectId] = useState(propProjectId || null);
+  const [projectTitle, setProjectTitle] = useState('');
   const [templateId, setTemplateId] = useState(propTemplate?.id || 'denim');
+  const [templateSnapshot, setTemplateSnapshot] = useState(propTemplate || null);
   const [paperColor, setPaperColor] = useState(propPaperColor || '#ffffff');
-  const [paperPattern, setPaperPattern] = useState('none');
+  const [paperPattern, setPaperPattern] = useState(propPaperPattern || 'none');
   const [filterId, setFilterId] = useState(propFilterId || 'clean-original');
-  const [filterIntensity, setFilterIntensity] = useState(100);
+  const [filterIntensity, setFilterIntensity] = useState(propFilterIntensity ?? 100);
+  const [includeVideoOnSave, setIncludeVideoOnSave] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
 
-  // Global & Per-Photo adjustments
   const [selectedSlotIndex, setSelectedSlotIndex] = useState(0);
-  const [adjustments, setAdjustments] = useState({
-    brightness: 0,
-    contrast: 0,
-    saturation: 0,
-    exposure: 0,
-    temperature: 0,
-    tint: 0,
-    grain: 0,
-    vignette: 0,
-    blur: 0,
-  });
-
-  // Photo slot transforms: { [slotIndex]: { panX, panY, zoom, rotate, mirror } }
-  const [photoTransforms, setPhotoTransforms] = useState({});
-
-  // Borders
-  const [borders, setBorders] = useState({
-    width: 0,
-    color: '#ffffff',
-    radius: 14,
-  });
-
-  // Stickers array: [{ id, type, x, y, size, rotation, opacity, zIndex }]
-  const [stickers, setStickers] = useState([]);
+  const [adjustments, setAdjustments] = useState({ ...DEFAULT_ADJUSTMENTS, ...propAdjustments });
+  const [photoTransforms, setPhotoTransforms] = useState(propPhotoTransforms || {});
+  const [borders, setBorders] = useState({ ...DEFAULT_BORDERS, ...propBorders });
+  const [stickers, setStickers] = useState(propStickers || []);
   const [selectedStickerId, setSelectedStickerId] = useState(null);
+  const [texts, setTexts] = useState(propTexts || []);
+  const [eventMeta, setEventMeta] = useState(propEventMeta || null);
 
-  // Texts array: [{ id, text, x, y, fontSize, fontFamily, color, rotation, outlineColor, outlineWidth }]
-  const [texts, setTexts] = useState([]);
-  const [selectedTextId, setSelectedTextId] = useState(null);
-
-  // Undo / Redo History
-  const [history, setHistory] = useState([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
+  // Bounded Undo/Redo History State (initialized cleanly with baseline at index 0)
+  const [historyState, setHistoryState] = useState(() =>
+    createHistoryState({
+      templateId: propTemplate?.id || 'denim',
+      paperColor: propPaperColor || '#ffffff',
+      paperPattern: propPaperPattern || 'none',
+      filterId: propFilterId || 'clean-original',
+      filterIntensity: propFilterIntensity ?? 100,
+      adjustments: { ...DEFAULT_ADJUSTMENTS, ...propAdjustments },
+      photoTransforms: propPhotoTransforms || {},
+      borders: { ...DEFAULT_BORDERS, ...propBorders },
+      stickers: propStickers || [],
+      texts: propTexts || [],
+    })
+  );
+  const historyRef = useRef(historyState);
   const isApplyingHistory = useRef(false);
   const snapshotDebounceTimer = useRef(null);
 
-  // Notification state
+  // Ref holding always-fresh design state so debounced snapshots never capture stale closures
+  const latestDesignRef = useRef({});
+  latestDesignRef.current = {
+    templateId,
+    paperColor,
+    paperPattern,
+    filterId,
+    filterIntensity,
+    adjustments,
+    photoTransforms,
+    borders,
+    stickers,
+    texts,
+  };
+
   const [toastMessage, setToastMessage] = useState(null);
+  const [errorMessage, setErrorMessage] = useState(null);
 
-  // Hydrate state from initialProject or props when modal opens
-  useEffect(() => {
-    if (isOpen) {
-      if (initialProject) {
-        if (initialProject.templateId) setTemplateId(initialProject.templateId);
-        if (initialProject.paperColor) setPaperColor(initialProject.paperColor);
-        if (initialProject.paperPattern) setPaperPattern(initialProject.paperPattern);
-        if (initialProject.filterId) setFilterId(initialProject.filterId);
-        if (initialProject.filterIntensity !== undefined) setFilterIntensity(initialProject.filterIntensity);
-        if (initialProject.adjustments) setAdjustments(initialProject.adjustments);
-        if (initialProject.photoTransforms) setPhotoTransforms(initialProject.photoTransforms);
-        if (initialProject.borders) setBorders(initialProject.borders);
-        if (initialProject.stickers) setStickers(initialProject.stickers);
-        if (initialProject.texts) setTexts(initialProject.texts);
-      } else {
-        if (propTemplate?.id) setTemplateId(propTemplate.id);
-        if (propFilterId) setFilterId(propFilterId);
-        if (propPaperColor) setPaperColor(propPaperColor);
-      }
-
-      // Initialize clean history baseline
-      setHistory([]);
-      setHistoryIndex(-1);
+  const clearPendingSnapshot = useCallback(() => {
+    if (snapshotDebounceTimer.current) {
+      clearTimeout(snapshotDebounceTimer.current);
+      snapshotDebounceTimer.current = null;
     }
-  }, [isOpen, initialProject, propTemplate, propFilterId, propPaperColor]);
+  }, []);
 
-  const currentTemplate = customTemplates.find(t => t.id === templateId) || 
-    getTemplateById(templateId, customTemplates) || 
+  // Hydrate full project / prop state when editor opens or initialProject switches
+  useEffect(() => {
+    if (!isOpen) {
+      clearPendingSnapshot();
+      return;
+    }
+
+    const src = initialProject || {};
+    const initTemplateId = src.templateId || propTemplate?.id || 'denim';
+    const initTemplateSnap = src.customTemplate || (initTemplateId.startsWith('custom') ? propTemplate : null);
+    const initPaperColor = src.paperColor || propPaperColor || '#ffffff';
+    const initPaperPattern = src.paperPattern || propPaperPattern || 'none';
+    const initFilterId = src.filterId || propFilterId || 'clean-original';
+    const initFilterIntensity = src.filterIntensity ?? propFilterIntensity ?? 100;
+    const initAdjustments = { ...DEFAULT_ADJUSTMENTS, ...(src.adjustments || propAdjustments || {}) };
+    const initTransforms = JSON.parse(JSON.stringify(src.photoTransforms || propPhotoTransforms || {}));
+    const initBorders = { ...DEFAULT_BORDERS, ...(src.borders || propBorders || {}) };
+    const initStickers = JSON.parse(JSON.stringify(src.stickers || propStickers || []));
+    const initTexts = JSON.parse(JSON.stringify(src.texts || propTexts || []));
+    const initEventMeta = src.eventMeta || propEventMeta || null;
+
+    setActiveProjectId(src.id || propProjectId || null);
+    setProjectTitle(src.title || '');
+    setTemplateId(initTemplateId);
+    setTemplateSnapshot(initTemplateSnap);
+    setPaperColor(initPaperColor);
+    setPaperPattern(initPaperPattern);
+    setFilterId(initFilterId);
+    setFilterIntensity(initFilterIntensity);
+    setAdjustments(initAdjustments);
+    setPhotoTransforms(initTransforms);
+    setBorders(initBorders);
+    setStickers(initStickers);
+    setTexts(initTexts);
+    setEventMeta(initEventMeta);
+    setSelectedStickerId(null);
+    setSelectedSlotIndex(0);
+    setErrorMessage(null);
+    setToastMessage(null);
+
+    const baseline = createHistoryState({
+      templateId: initTemplateId,
+      paperColor: initPaperColor,
+      paperPattern: initPaperPattern,
+      filterId: initFilterId,
+      filterIntensity: initFilterIntensity,
+      adjustments: initAdjustments,
+      photoTransforms: initTransforms,
+      borders: initBorders,
+      stickers: initStickers,
+      texts: initTexts,
+    });
+    historyRef.current = baseline;
+    setHistoryState(baseline);
+  }, [isOpen, initialProject]);
+
+  // Cleanup timer on unmount
+  useEffect(() => {
+    return () => clearPendingSnapshot();
+  }, [clearPendingSnapshot]);
+
+  const currentTemplate =
+    customTemplates.find((t) => t.id === templateId) ||
+    (templateSnapshot && templateSnapshot.id === templateId ? templateSnapshot : null) ||
+    getTemplateById(templateId, customTemplates) ||
     BUILTIN_TEMPLATES[0];
 
-  // Debounced snapshot taker to group continuous slider drags into 1 history step
-  const pushStateSnapshot = useCallback((partialState = {}, immediate = false) => {
-    if (isApplyingHistory.current) return;
+  const applySnapshotToState = useCallback((target) => {
+    if (!target) return;
+    isApplyingHistory.current = true;
+    setTemplateId(target.templateId);
+    setPaperColor(target.paperColor);
+    setPaperPattern(target.paperPattern);
+    setFilterId(target.filterId);
+    setFilterIntensity(target.filterIntensity);
+    setAdjustments(target.adjustments);
+    setPhotoTransforms(target.photoTransforms);
+    setBorders(target.borders);
+    setStickers(target.stickers);
+    setTexts(target.texts);
+    setTimeout(() => {
+      isApplyingHistory.current = false;
+    }, 30);
+  }, []);
 
-    const recordSnapshot = () => {
-      const snapshot = {
-        templateId,
-        paperColor,
-        paperPattern,
-        filterId,
-        filterIntensity,
-        adjustments: { ...adjustments },
-        photoTransforms: { ...photoTransforms },
-        borders: { ...borders },
-        stickers: [...stickers],
-        texts: [...texts],
-        ...partialState,
+  const pushStateSnapshot = useCallback(
+    (partialState = {}, immediate = false) => {
+      if (isApplyingHistory.current) return;
+
+      const commit = () => {
+        if (!isOpen || isApplyingHistory.current) return;
+        const snapshot = {
+          ...latestDesignRef.current,
+          ...partialState,
+        };
+        const nextHist = pushHistorySnapshot(historyRef.current, snapshot);
+        historyRef.current = nextHist;
+        setHistoryState(nextHist);
       };
 
-      setHistory(prev => {
-        const upToCurrent = prev.slice(0, historyIndex + 1);
-        return [...upToCurrent, snapshot].slice(-25);
-      });
-      setHistoryIndex(prev => prev + 1);
-    };
+      clearPendingSnapshot();
+      if (immediate) {
+        commit();
+      } else {
+        snapshotDebounceTimer.current = setTimeout(commit, 320);
+      }
+    },
+    [isOpen, clearPendingSnapshot]
+  );
 
-    if (immediate) {
-      if (snapshotDebounceTimer.current) clearTimeout(snapshotDebounceTimer.current);
-      recordSnapshot();
-    } else {
-      if (snapshotDebounceTimer.current) clearTimeout(snapshotDebounceTimer.current);
-      snapshotDebounceTimer.current = setTimeout(recordSnapshot, 350);
-    }
-  }, [templateId, paperColor, paperPattern, filterId, filterIntensity, adjustments, photoTransforms, borders, stickers, texts, historyIndex]);
-
-  // Undo action
   const handleUndo = useCallback(() => {
-    if (historyIndex > 0) {
-      isApplyingHistory.current = true;
-      const target = history[historyIndex - 1];
-      setTemplateId(target.templateId);
-      setPaperColor(target.paperColor);
-      setPaperPattern(target.paperPattern);
-      setFilterId(target.filterId);
-      setFilterIntensity(target.filterIntensity);
-      setAdjustments(target.adjustments);
-      setPhotoTransforms(target.photoTransforms);
-      setBorders(target.borders);
-      setStickers(target.stickers);
-      setTexts(target.texts);
-      setHistoryIndex(historyIndex - 1);
-      setTimeout(() => { isApplyingHistory.current = false; }, 50);
+    clearPendingSnapshot();
+    const { state: nextHist, snapshot, changed } = undoHistory(historyRef.current);
+    if (changed && snapshot) {
+      historyRef.current = nextHist;
+      setHistoryState(nextHist);
+      applySnapshotToState(snapshot);
     }
-  }, [history, historyIndex]);
+  }, [clearPendingSnapshot, applySnapshotToState]);
 
-  // Redo action
   const handleRedo = useCallback(() => {
-    if (historyIndex < history.length - 1) {
-      isApplyingHistory.current = true;
-      const target = history[historyIndex + 1];
-      setTemplateId(target.templateId);
-      setPaperColor(target.paperColor);
-      setPaperPattern(target.paperPattern);
-      setFilterId(target.filterId);
-      setFilterIntensity(target.filterIntensity);
-      setAdjustments(target.adjustments);
-      setPhotoTransforms(target.photoTransforms);
-      setBorders(target.borders);
-      setStickers(target.stickers);
-      setTexts(target.texts);
-      setHistoryIndex(historyIndex + 1);
-      setTimeout(() => { isApplyingHistory.current = false; }, 50);
+    clearPendingSnapshot();
+    const { state: nextHist, snapshot, changed } = redoHistory(historyRef.current);
+    if (changed && snapshot) {
+      historyRef.current = nextHist;
+      setHistoryState(nextHist);
+      applySnapshotToState(snapshot);
     }
-  }, [history, historyIndex]);
+  }, [clearPendingSnapshot, applySnapshotToState]);
 
-  // Guard keyboard shortcuts: never trigger while user is typing in input or textarea
+  // Scoped Keyboard Shortcuts (only when editor is open and user is not typing)
   useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e) => {
       const target = e.target;
       if (target) {
         const tag = target.tagName ? target.tagName.toUpperCase() : '';
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) return;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 'y') {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [isOpen, handleUndo, handleRedo]);
 
-  // Re-render canvas whenever design state changes
+  // Live Canvas Re-render
   useEffect(() => {
     if (!isOpen || !canvasRef.current || !currentTemplate) return;
     const token = { isCancelled: false };
@@ -239,21 +316,65 @@ export default function StudioEditorModal({
       borders,
       stickers,
       texts,
+      eventMeta,
       dateStamp: true,
       cancelToken: token,
-    }).catch(err => {
+    }).catch((err) => {
       console.warn('Canvas render error in StudioEditorModal:', err);
     });
 
     return () => {
       token.isCancelled = true;
     };
-  }, [isOpen, currentTemplate, photos, filterId, filterIntensity, adjustments, photoTransforms, paperColor, paperPattern, borders, stickers, texts]);
+  }, [
+    isOpen,
+    currentTemplate,
+    photos,
+    filterId,
+    filterIntensity,
+    adjustments,
+    photoTransforms,
+    paperColor,
+    paperPattern,
+    borders,
+    stickers,
+    texts,
+    eventMeta,
+  ]);
 
   if (!isOpen) return null;
 
-  // Selected slot transform helper
-  const curTransform = photoTransforms[selectedSlotIndex] || { panX: 0, panY: 0, zoom: 1.0, rotate: 0, mirror: false };
+  const slotCount = currentTemplate?.slotCount || photos.length || 4;
+  const filledPhotoCount = countCapturedPhotos(photos);
+  const selectedPhoto = photos[selectedSlotIndex];
+  const curTransform = photoTransforms[selectedSlotIndex] || {
+    panX: 0,
+    panY: 0,
+    zoom: 1.0,
+    rotate: 0,
+    mirror: false,
+  };
+
+  const getCurrentDesignPayload = () => ({
+    projectId: activeProjectId,
+    template: currentTemplate,
+    paperColor,
+    paperPattern,
+    filterId,
+    filterIntensity,
+    adjustments,
+    photoTransforms,
+    borders,
+    stickers,
+    texts,
+    eventMeta,
+  });
+
+  const handleCloseWithSync = () => {
+    clearPendingSnapshot();
+    if (onApplyDesign) onApplyDesign(getCurrentDesignPayload());
+    onClose();
+  };
 
   const updateSelectedSlotTransform = (patch, immediate = false) => {
     const nextTransforms = {
@@ -267,7 +388,6 @@ export default function StudioEditorModal({
     pushStateSnapshot({ photoTransforms: nextTransforms }, immediate);
   };
 
-  // Sticker helpers
   const handleAddSticker = (stickerType) => {
     const newSticker = {
       id: `sticker_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -286,13 +406,12 @@ export default function StudioEditorModal({
   };
 
   const handleDeleteSticker = (id) => {
-    const nextStickers = stickers.filter(s => s.id !== id);
+    const nextStickers = stickers.filter((s) => s.id !== id);
     setStickers(nextStickers);
     if (selectedStickerId === id) setSelectedStickerId(null);
     pushStateSnapshot({ stickers: nextStickers }, true);
   };
 
-  // Text helpers
   const handleAddText = () => {
     const newText = {
       id: `text_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -309,85 +428,114 @@ export default function StudioEditorModal({
     };
     const nextTexts = [...texts, newText];
     setTexts(nextTexts);
-    setSelectedTextId(newText.id);
     pushStateSnapshot({ texts: nextTexts }, true);
   };
 
   const handleDeleteText = (id) => {
-    const nextTexts = texts.filter(t => t.id !== id);
+    const nextTexts = texts.filter((t) => t.id !== id);
     setTexts(nextTexts);
-    if (selectedTextId === id) setSelectedTextId(null);
     pushStateSnapshot({ texts: nextTexts }, true);
   };
 
-  // Save to Gallery in IndexedDB
+  // Save to Gallery in IndexedDB (waits for transaction completion!)
   const handleSaveProject = async () => {
+    setIsSaving(true);
+    setErrorMessage(null);
     try {
       let thumbUrl = null;
       if (canvasRef.current) {
         thumbUrl = canvasRef.current.toDataURL('image/jpeg', 0.85);
       }
-      await saveProject({
-        title: `${currentTemplate.name} • ${new Date().toLocaleDateString()}`,
-        thumbnailDataUrl: thumbUrl,
-        photos,
-        captureCount: photos.length || 4,
-        templateId,
-        paperColor,
-        paperPattern,
-        filterId,
-        filterIntensity,
-        adjustments,
-        photoTransforms,
-        borders,
-        stickers,
-        texts,
-      });
 
-      setToastMessage('Project saved to Local Gallery!');
-      setTimeout(() => setToastMessage(null), 2500);
-      if (onSaveToGallerySuccess) onSaveToGallerySuccess();
+      const customSnap =
+        currentTemplate?.id?.startsWith('custom') || templateSnapshot
+          ? currentTemplate
+          : null;
+
+      const saved = await saveProject(
+        {
+          id: activeProjectId || undefined,
+          title: projectTitle || `${currentTemplate.name} • ${new Date().toLocaleDateString()}`,
+          thumbnailDataUrl: thumbUrl,
+          photos,
+          captureCount: slotCount,
+          templateId,
+          customTemplate: customSnap,
+          paperColor,
+          paperPattern,
+          filterId,
+          filterIntensity,
+          adjustments,
+          photoTransforms,
+          borders,
+          stickers,
+          texts,
+          eventMeta,
+          sessionVideo: includeVideoOnSave ? sessionVideo : null,
+        },
+        { includeSessionVideo: includeVideoOnSave }
+      );
+
+      setActiveProjectId(saved.id);
+      setProjectTitle(saved.title);
+      if (onApplyDesign) {
+        onApplyDesign({ ...getCurrentDesignPayload(), projectId: saved.id });
+      }
+      setToastMessage('Project & media blobs safely saved to Gallery!');
+      setTimeout(() => setToastMessage(null), 2800);
+      if (onSaveToGallerySuccess) onSaveToGallerySuccess(saved);
     } catch (err) {
       console.error('Failed to save project:', err);
-      setToastMessage('Could not save to local storage.');
-      setTimeout(() => setToastMessage(null), 2500);
+      setErrorMessage(err?.message || 'Could not save project to IndexedDB.');
+    } finally {
+      setIsSaving(false);
     }
   };
 
-  // Filter list by category & search query
-  const filteredFilters = FILTERS.filter(f => {
+  const filteredFilters = FILTERS.filter((f) => {
     if (filterCategory !== 'all' && f.category !== filterCategory) return false;
-    if (filterSearch && !f.name.toLowerCase().includes(filterSearch.toLowerCase()) && !f.description.toLowerCase().includes(filterSearch.toLowerCase())) return false;
+    if (
+      filterSearch &&
+      !f.name.toLowerCase().includes(filterSearch.toLowerCase()) &&
+      !f.description.toLowerCase().includes(filterSearch.toLowerCase())
+    ) {
+      return false;
+    }
     return true;
   });
+
+  const selectedSticker = stickers.find((s) => s.id === selectedStickerId);
+  const canUndo = canUndoHistory(historyState);
+  const canRedo = canRedoHistory(historyState);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/90 backdrop-blur-md animate-fade-in select-none">
       <div className="relative w-full max-w-6xl h-[95vh] max-h-[880px] bg-studio-950 border border-studio-700 rounded-3xl shadow-2xl flex flex-col overflow-hidden">
         
-        {/* ============================================================ */}
         {/* TOP TOOLBAR */}
-        {/* ============================================================ */}
         <header className="flex-shrink-0 h-14 px-4 md:px-6 flex items-center justify-between border-b border-white/10 bg-studio-900/80">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-rose-500 to-pink-500 flex items-center justify-center text-white shadow-md">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-rose-500 to-pink-500 flex items-center justify-center text-white shadow-md flex-shrink-0">
               <Sparkles className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+            <div className="min-w-0">
+              <h2 className="text-sm font-extrabold text-white flex items-center gap-2 truncate">
                 <span>STUDIO DESIGN EDITOR</span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
                   {currentTemplate.name}
+                </span>
+                <span className="hidden sm:inline text-[10px] font-mono text-slate-400">
+                  ({filledPhotoCount}/{slotCount} photos)
                 </span>
               </h2>
             </div>
           </div>
 
-          {/* Center: Undo / Redo Toolbar */}
+          {/* Undo / Redo */}
           <div className="flex items-center gap-1 bg-black/40 p-1 rounded-xl border border-white/10">
             <button
               onClick={handleUndo}
-              disabled={historyIndex <= 0}
+              disabled={!canUndo}
               title="Undo (Ctrl+Z)"
               className="p-1.5 rounded-lg text-slate-300 hover:text-white disabled:opacity-30 disabled:hover:text-slate-300 hover:bg-white/10 transition-all"
             >
@@ -395,40 +543,32 @@ export default function StudioEditorModal({
             </button>
             <button
               onClick={handleRedo}
-              disabled={historyIndex >= history.length - 1}
+              disabled={!canRedo}
               title="Redo (Ctrl+Y)"
               className="p-1.5 rounded-lg text-slate-300 hover:text-white disabled:opacity-30 disabled:hover:text-slate-300 hover:bg-white/10 transition-all"
             >
               <Redo2 className="w-4 h-4" />
             </button>
+            <span className="hidden md:inline px-1.5 text-[10px] font-mono text-slate-500">
+              {historyState.index + 1}/{historyState.entries.length}
+            </span>
           </div>
 
-          {/* Right: Save & Export Actions */}
+          {/* Save & Export Actions */}
           <div className="flex items-center gap-2">
             <button
               onClick={handleSaveProject}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-studio-800 hover:bg-studio-700 text-slate-200 border border-white/10 rounded-xl text-xs font-semibold active:scale-95 transition-all"
+              disabled={isSaving}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-studio-800 hover:bg-studio-700 disabled:opacity-60 text-slate-200 border border-white/10 rounded-xl text-xs font-semibold active:scale-95 transition-all"
             >
               <Save className="w-3.5 h-3.5 text-accent-cyan" />
-              <span>Save Session</span>
+              <span>{isSaving ? 'Saving...' : activeProjectId ? 'Update Saved' : 'Save Session'}</span>
             </button>
 
             <button
               onClick={() => {
-                if (onOpenExport) {
-                  onOpenExport({
-                    template: currentTemplate,
-                    paperColor,
-                    paperPattern,
-                    filterId,
-                    filterIntensity,
-                    adjustments,
-                    photoTransforms,
-                    borders,
-                    stickers,
-                    texts,
-                  });
-                }
+                clearPendingSnapshot();
+                if (onOpenExport) onOpenExport(getCurrentDesignPayload());
               }}
               className="flex items-center gap-1.5 px-4 py-1.5 bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-600 hover:to-pink-600 text-white rounded-xl text-xs font-bold shadow-lg shadow-rose-500/25 active:scale-95 transition-all"
             >
@@ -437,7 +577,7 @@ export default function StudioEditorModal({
             </button>
 
             <button
-              onClick={onClose}
+              onClick={handleCloseWithSync}
               className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-all ml-1"
             >
               <X className="w-4 h-4" />
@@ -445,29 +585,36 @@ export default function StudioEditorModal({
           </div>
         </header>
 
-        {/* Toast alert */}
+        {/* Alerts */}
         {toastMessage && (
-          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-50 bg-emerald-500/90 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xl flex items-center gap-2">
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-50 bg-emerald-500/95 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xl flex items-center gap-2">
             <Check className="w-3.5 h-3.5" />
             <span>{toastMessage}</span>
           </div>
         )}
+        {errorMessage && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-50 bg-rose-600/95 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xl flex items-center gap-2 max-w-md">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <span>{errorMessage}</span>
+            <button onClick={() => setErrorMessage(null)} className="ml-2 hover:opacity-75">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
-        {/* ============================================================ */}
         {/* WORKSPACE BODY */}
-        {/* ============================================================ */}
         <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
           
           {/* LEFT ICON TAB NAVIGATION */}
           <nav className="w-full md:w-16 bg-studio-900 border-b md:border-b-0 md:border-r border-white/10 p-2 flex md:flex-col items-center justify-around md:justify-start gap-1 md:gap-3 flex-shrink-0 z-20 overflow-x-auto">
             {[
-              { id: 'filters', label: '35 Filters', icon: Wand2, color: 'text-rose-400' },
-              { id: 'adjustments', label: 'Tone', icon: Sliders, color: 'text-amber-400' },
+              { id: 'filters', label: 'Filters', icon: Wand2, color: 'text-rose-400' },
+              { id: 'adjustments', label: 'Glam & Tone', icon: Sliders, color: 'text-amber-400' },
               { id: 'position', label: 'Crop', icon: Crop, color: 'text-cyan-400' },
               { id: 'stickers', label: 'Deco', icon: Smile, color: 'text-yellow-400' },
               { id: 'text', label: 'Text', icon: Type, color: 'text-purple-400' },
               { id: 'borders', label: 'Paper', icon: Palette, color: 'text-pink-400' },
-            ].map(tab => {
+            ].map((tab) => {
               const Icon = tab.icon;
               const isSel = activeTab === tab.id;
               return (
@@ -482,7 +629,7 @@ export default function StudioEditorModal({
                   }`}
                 >
                   <Icon className={`w-5 h-5 ${isSel ? tab.color : ''}`} />
-                  <span className="text-[9px] font-bold mt-0.5">{tab.label}</span>
+                  <span className="text-[9px] font-bold mt-0.5 text-center leading-tight">{tab.label}</span>
                 </button>
               );
             })}
@@ -499,7 +646,6 @@ export default function StudioEditorModal({
                   <span className="text-[10px] text-slate-400">{filteredFilters.length} presets</span>
                 </div>
 
-                {/* Filter Search */}
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
@@ -511,7 +657,6 @@ export default function StudioEditorModal({
                   />
                 </div>
 
-                {/* Filter Category Tabs */}
                 <div className="flex items-center gap-1 overflow-x-auto pb-1 scrollbar-none text-[10px]">
                   <button
                     onClick={() => setFilterCategory('all')}
@@ -519,9 +664,9 @@ export default function StudioEditorModal({
                       filterCategory === 'all' ? 'bg-rose-500 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    All (35)
+                    All ({FILTERS.length})
                   </button>
-                  {FILTER_CATEGORIES.map(cat => (
+                  {FILTER_CATEGORIES.map((cat) => (
                     <button
                       key={cat.id}
                       onClick={() => setFilterCategory(cat.id)}
@@ -534,7 +679,6 @@ export default function StudioEditorModal({
                   ))}
                 </div>
 
-                {/* Intensity slider */}
                 <div className="flex flex-col gap-1 p-2.5 rounded-xl bg-black/40 border border-white/5">
                   <div className="flex justify-between text-[11px] font-semibold text-slate-300">
                     <span>Filter Intensity</span>
@@ -554,9 +698,8 @@ export default function StudioEditorModal({
                   />
                 </div>
 
-                {/* Filter Grid */}
                 <div className="grid grid-cols-2 gap-1.5 max-h-[380px] overflow-y-auto pr-1">
-                  {filteredFilters.map(f => {
+                  {filteredFilters.map((f) => {
                     const isSel = f.id === filterId;
                     return (
                       <button
@@ -581,16 +724,18 @@ export default function StudioEditorModal({
               </div>
             )}
 
-            {/* TAB: TONE & COLOR ADJUSTMENTS */}
+            {/* TAB: TONE & GLAM PORTRAIT ADJUSTMENTS */}
             {activeTab === 'adjustments' && (
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-bold text-white uppercase tracking-wider">Tone & Color</h3>
+                  <h3 className="text-xs font-bold text-white uppercase tracking-wider">Glam & Tone</h3>
                   <button
                     onClick={() => {
-                      const resetAdj = { brightness: 0, contrast: 0, saturation: 0, exposure: 0, temperature: 0, tint: 0, grain: 0, vignette: 0, blur: 0 };
-                      setAdjustments(resetAdj);
-                      pushStateSnapshot({ adjustments: resetAdj }, true);
+                      if (window.confirm('Reset all tone, glam glow, and grain adjustments?')) {
+                        const resetAdj = { ...DEFAULT_ADJUSTMENTS };
+                        setAdjustments(resetAdj);
+                        pushStateSnapshot({ adjustments: resetAdj }, true);
+                      }
                     }}
                     className="flex items-center gap-1 text-[10px] text-rose-400 hover:underline"
                   >
@@ -599,20 +744,60 @@ export default function StudioEditorModal({
                   </button>
                 </div>
 
+                {/* Quick Glam Presets */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => {
+                      const nextAdj = { ...adjustments, softGlow: 38, exposure: 8, temperature: 6, contrast: 6 };
+                      setAdjustments(nextAdj);
+                      pushStateSnapshot({ adjustments: nextAdj }, true);
+                    }}
+                    className="py-1.5 px-2 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 rounded-xl text-[11px] font-bold text-rose-200 transition-all"
+                  >
+                    ✨ Warm Glam Glow
+                  </button>
+                  <button
+                    onClick={() => {
+                      const nextAdj = { ...adjustments, softGlow: 28, saturation: -100, contrast: 18, exposure: 5 };
+                      setAdjustments(nextAdj);
+                      pushStateSnapshot({ adjustments: nextAdj }, true);
+                    }}
+                    className="py-1.5 px-2 bg-white/10 hover:bg-white/15 border border-white/15 rounded-xl text-[11px] font-bold text-slate-200 transition-all"
+                  >
+                    🖤 K-B&W Glam
+                  </button>
+                </div>
+
                 {[
+                  { key: 'softGlow', label: 'Glam Portrait Soft Glow', min: 0, max: 100 },
                   { key: 'exposure', label: 'Exposure', min: -50, max: 50 },
                   { key: 'brightness', label: 'Brightness', min: -50, max: 50 },
                   { key: 'contrast', label: 'Contrast', min: -50, max: 50 },
-                  { key: 'saturation', label: 'Saturation', min: -50, max: 50 },
+                  { key: 'saturation', label: 'Saturation', min: -100, max: 50 },
                   { key: 'temperature', label: 'Warmth / Temperature', min: -50, max: 50 },
                   { key: 'tint', label: 'Tint (Green / Magenta)', min: -50, max: 50 },
                   { key: 'grain', label: 'Film Grain Texture', min: 0, max: 100 },
                   { key: 'vignette', label: 'Vignette Falloff', min: 0, max: 100 },
-                ].map(item => (
+                ].map((item) => (
                   <div key={item.key} className="flex flex-col gap-1 p-2 rounded-xl bg-black/30 border border-white/5">
-                    <div className="flex justify-between text-[11px] font-semibold text-slate-300">
+                    <div className="flex justify-between items-center text-[11px] font-semibold text-slate-300">
                       <span>{item.label}</span>
-                      <span className="font-mono text-rose-400">{adjustments[item.key] || 0}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-rose-400">{adjustments[item.key] || 0}</span>
+                        {(adjustments[item.key] || 0) !== 0 && (
+                          <button
+                            onClick={() => {
+                              const nextAdj = { ...adjustments, [item.key]: 0 };
+                              setAdjustments(nextAdj);
+                              pushStateSnapshot({ adjustments: nextAdj }, true);
+                            }}
+                            title={`Reset ${item.label}`}
+                            className="text-slate-500 hover:text-white"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <input
                       type="range"
@@ -636,103 +821,124 @@ export default function StudioEditorModal({
               <div className="flex flex-col gap-3">
                 <h3 className="text-xs font-bold text-white uppercase tracking-wider">Photo Positioning</h3>
                 
-                {/* Select slot */}
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[11px] text-slate-400">Select Shot to Reposition:</span>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {Array.from({ length: photos.length || 4 }).map((_, idx) => (
+                  <span className="text-[11px] text-slate-400">Select Shot Slot:</span>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
+                    {Array.from({ length: slotCount }).map((_, idx) => {
+                      const hasPh = Boolean(photos[idx] && !photos[idx].isMissingMedia);
+                      return (
+                        <button
+                          key={idx}
+                          onClick={() => setSelectedSlotIndex(idx)}
+                          className={`py-1.5 rounded-xl font-bold text-xs border transition-all ${
+                            selectedSlotIndex === idx
+                              ? 'bg-rose-500 text-white border-rose-400'
+                              : hasPh
+                                ? 'bg-black/30 text-slate-300 border-white/5 hover:bg-white/5'
+                                : 'bg-black/20 text-amber-400/70 border-dashed border-amber-500/30'
+                          }`}
+                        >
+                          {hasPh ? `Shot ${idx + 1}` : `Empty ${idx + 1}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {!selectedPhoto || selectedPhoto.isMissingMedia ? (
+                  <div className="p-4 rounded-2xl bg-black/40 border border-dashed border-white/15 text-center flex flex-col items-center gap-2 text-slate-400">
+                    <Camera className="w-6 h-6 text-slate-500" />
+                    <p className="text-xs font-semibold text-slate-300">
+                      Slot {selectedSlotIndex + 1} has no captured photo
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Close editor and retake/replace Shot {selectedSlotIndex + 1} in Review, or choose another shot above.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-black/30 border border-white/5">
+                      <div className="flex justify-between text-[11px] font-semibold text-slate-300">
+                        <span>Crop Zoom</span>
+                        <span className="font-mono text-rose-400">{(curTransform.zoom || 1.0).toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1.0}
+                        max={2.5}
+                        step={0.05}
+                        value={curTransform.zoom || 1.0}
+                        onChange={(e) => updateSelectedSlotTransform({ zoom: Number(e.target.value) })}
+                        className="w-full accent-rose-500 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-black/30 border border-white/5">
+                      <span className="text-[11px] font-semibold text-slate-300">Pan Horizontal / Vertical</span>
+                      <div className="grid grid-cols-2 gap-2 mt-1">
+                        <div>
+                          <div className="flex justify-between text-[10px] text-slate-400 mb-1">
+                            <span>X Offset</span>
+                            <span className="font-mono">{(curTransform.panX || 0).toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            value={curTransform.panX || 0}
+                            onChange={(e) => updateSelectedSlotTransform({ panX: Number(e.target.value) })}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between text-[10px] text-slate-400 mb-1">
+                            <span>Y Offset</span>
+                            <span className="font-mono">{(curTransform.panY || 0).toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            value={curTransform.panY || 0}
+                            onChange={(e) => updateSelectedSlotTransform({ panY: Number(e.target.value) })}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 mt-1">
                       <button
-                        key={idx}
-                        onClick={() => setSelectedSlotIndex(idx)}
-                        className={`py-1.5 rounded-xl font-bold text-xs border transition-all ${
-                          selectedSlotIndex === idx
-                            ? 'bg-rose-500 text-white border-rose-400'
-                            : 'bg-black/30 text-slate-300 border-white/5 hover:bg-white/5'
+                        onClick={() => updateSelectedSlotTransform({ rotate: ((curTransform.rotate || 0) + 90) % 360 }, true)}
+                        className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-black/40 hover:bg-white/10 text-slate-200 border border-white/10 text-xs font-semibold"
+                      >
+                        <RotateCw className="w-3.5 h-3.5 text-accent-amber" />
+                        <span>Rotate 90° ({curTransform.rotate || 0}°)</span>
+                      </button>
+
+                      <button
+                        onClick={() => updateSelectedSlotTransform({ mirror: !curTransform.mirror }, true)}
+                        className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-all ${
+                          curTransform.mirror
+                            ? 'bg-rose-500/20 border-rose-400 text-rose-300'
+                            : 'bg-black/40 hover:bg-white/10 text-slate-200 border-white/10'
                         }`}
                       >
-                        Shot {idx + 1}
+                        <FlipHorizontal className="w-3.5 h-3.5 text-accent-pink" />
+                        <span>Flip Mirror</span>
                       </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Zoom control */}
-                <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-black/30 border border-white/5">
-                  <div className="flex justify-between text-[11px] font-semibold text-slate-300">
-                    <span>Crop Zoom</span>
-                    <span className="font-mono text-rose-400">{(curTransform.zoom || 1.0).toFixed(1)}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1.0}
-                    max={2.5}
-                    step={0.05}
-                    value={curTransform.zoom || 1.0}
-                    onChange={(e) => updateSelectedSlotTransform({ zoom: Number(e.target.value) })}
-                    className="w-full accent-rose-500 cursor-pointer"
-                  />
-                </div>
-
-                {/* Pan X and Pan Y */}
-                <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-black/30 border border-white/5">
-                  <span className="text-[11px] font-semibold text-slate-300">Pan Horizontal / Vertical</span>
-                  <div className="grid grid-cols-2 gap-2 mt-1">
-                    <div>
-                      <span className="text-[10px] text-slate-400 block mb-1">X Offset</span>
-                      <input
-                        type="range"
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={curTransform.panX || 0}
-                        onChange={(e) => updateSelectedSlotTransform({ panX: Number(e.target.value) })}
-                        className="w-full accent-cyan-400 cursor-pointer"
-                      />
                     </div>
-                    <div>
-                      <span className="text-[10px] text-slate-400 block mb-1">Y Offset</span>
-                      <input
-                        type="range"
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={curTransform.panY || 0}
-                        onChange={(e) => updateSelectedSlotTransform({ panY: Number(e.target.value) })}
-                        className="w-full accent-cyan-400 cursor-pointer"
-                      />
-                    </div>
-                  </div>
-                </div>
 
-                {/* Rotate & Mirror Buttons */}
-                <div className="grid grid-cols-2 gap-2 mt-1">
-                  <button
-                    onClick={() => updateSelectedSlotTransform({ rotate: ((curTransform.rotate || 0) + 90) % 360 }, true)}
-                    className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-black/40 hover:bg-white/10 text-slate-200 border border-white/10 text-xs font-semibold"
-                  >
-                    <RotateCw className="w-3.5 h-3.5 text-accent-amber" />
-                    <span>Rotate 90°</span>
-                  </button>
-
-                  <button
-                    onClick={() => updateSelectedSlotTransform({ mirror: !curTransform.mirror }, true)}
-                    className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-all ${
-                      curTransform.mirror
-                        ? 'bg-rose-500/20 border-rose-400 text-rose-300'
-                        : 'bg-black/40 hover:bg-white/10 text-slate-200 border-white/10'
-                    }`}
-                  >
-                    <FlipHorizontal className="w-3.5 h-3.5 text-accent-pink" />
-                    <span>Flip Mirror</span>
-                  </button>
-                </div>
-
-                <button
-                  onClick={() => updateSelectedSlotTransform({ panX: 0, panY: 0, zoom: 1.0, rotate: 0, mirror: false }, true)}
-                  className="mt-2 py-2 text-xs font-bold text-slate-400 hover:text-white border border-white/10 rounded-xl"
-                >
-                  Reset Slot {selectedSlotIndex + 1} Crop
-                </button>
+                    <button
+                      onClick={() => updateSelectedSlotTransform({ panX: 0, panY: 0, zoom: 1.0, rotate: 0, mirror: false }, true)}
+                      className="mt-2 py-2 text-xs font-bold text-slate-400 hover:text-white border border-white/10 rounded-xl"
+                    >
+                      Reset Slot {selectedSlotIndex + 1} Crop
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -745,7 +951,7 @@ export default function StudioEditorModal({
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
-                  {STICKER_LIBRARY.map(st => (
+                  {STICKER_LIBRARY.map((st) => (
                     <button
                       key={st.id}
                       onClick={() => handleAddSticker(st.id)}
@@ -760,47 +966,44 @@ export default function StudioEditorModal({
                   ))}
                 </div>
 
-                {selectedStickerId && (
-                  <div className="mt-3 p-3 rounded-2xl bg-black/50 border border-white/10 flex flex-col gap-2.5">
+                {selectedSticker && (
+                  <div className="mt-3 p-3 rounded-2xl bg-black/50 border border-white/10 flex flex-col gap-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-bold text-rose-300">Selected Sticker</span>
                       <button
-                        onClick={() => handleDeleteSticker(selectedStickerId)}
+                        onClick={() => handleDeleteSticker(selectedSticker.id)}
                         className="text-rose-400 hover:text-rose-300 p-1"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
 
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[10px] text-slate-400">Scale Size</span>
-                      <input
-                        type="range"
-                        min={60}
-                        max={300}
-                        value={stickers.find(s => s.id === selectedStickerId)?.size || 120}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setStickers(prev => prev.map(s => s.id === selectedStickerId ? { ...s, size: val } : s));
-                        }}
-                        className="w-full accent-rose-500 cursor-pointer"
-                      />
-                    </div>
-
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[10px] text-slate-400">Rotation</span>
-                      <input
-                        type="range"
-                        min={-180}
-                        max={180}
-                        value={stickers.find(s => s.id === selectedStickerId)?.rotation || 0}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setStickers(prev => prev.map(s => s.id === selectedStickerId ? { ...s, rotation: val } : s));
-                        }}
-                        className="w-full accent-amber-400 cursor-pointer"
-                      />
-                    </div>
+                    {[
+                      { label: 'Horizontal Position', key: 'x', min: 0.05, max: 0.95, step: 0.02 },
+                      { label: 'Vertical Position', key: 'y', min: 0.05, max: 0.95, step: 0.02 },
+                      { label: 'Scale Size', key: 'size', min: 60, max: 300, step: 5 },
+                      { label: 'Rotation', key: 'rotation', min: -180, max: 180, step: 5 },
+                    ].map((ctrl) => (
+                      <div key={ctrl.key} className="flex flex-col gap-0.5">
+                        <span className="text-[10px] text-slate-400">{ctrl.label}</span>
+                        <input
+                          type="range"
+                          min={ctrl.min}
+                          max={ctrl.max}
+                          step={ctrl.step}
+                          value={selectedSticker[ctrl.key] ?? 0}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            const nextStickers = stickers.map((s) =>
+                              s.id === selectedSticker.id ? { ...s, [ctrl.key]: val } : s
+                            );
+                            setStickers(nextStickers);
+                            pushStateSnapshot({ stickers: nextStickers });
+                          }}
+                          className="w-full accent-rose-500 cursor-pointer"
+                        />
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -820,6 +1023,12 @@ export default function StudioEditorModal({
                   </button>
                 </div>
 
+                {texts.length === 0 && (
+                  <p className="text-xs text-slate-500 italic p-3 bg-black/20 rounded-xl border border-white/5 text-center">
+                    Tap "Add Text" to place custom titles or dates onto the strip.
+                  </p>
+                )}
+
                 {texts.map((txt) => (
                   <div key={txt.id} className="p-2.5 rounded-xl bg-black/40 border border-white/5 flex flex-col gap-2">
                     <div className="flex items-center justify-between">
@@ -828,7 +1037,9 @@ export default function StudioEditorModal({
                         value={txt.text}
                         onChange={(e) => {
                           const val = e.target.value;
-                          setTexts(prev => prev.map(t => t.id === txt.id ? { ...t, text: val } : t));
+                          const nextTexts = texts.map((t) => (t.id === txt.id ? { ...t, text: val } : t));
+                          setTexts(nextTexts);
+                          pushStateSnapshot({ texts: nextTexts });
                         }}
                         className="bg-transparent text-xs text-white font-bold border-b border-white/20 pb-0.5 focus:outline-none focus:border-rose-500 flex-1 mr-2"
                       />
@@ -847,7 +1058,9 @@ export default function StudioEditorModal({
                           value={txt.fontFamily}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setTexts(prev => prev.map(t => t.id === txt.id ? { ...t, fontFamily: val } : t));
+                            const nextTexts = texts.map((t) => (t.id === txt.id ? { ...t, fontFamily: val } : t));
+                            setTexts(nextTexts);
+                            pushStateSnapshot({ texts: nextTexts }, true);
                           }}
                           className="w-full bg-studio-950 text-slate-200 p-1 rounded border border-white/10"
                         >
@@ -865,9 +1078,48 @@ export default function StudioEditorModal({
                           value={txt.color || '#1e293b'}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setTexts(prev => prev.map(t => t.id === txt.id ? { ...t, color: val } : t));
+                            const nextTexts = texts.map((t) => (t.id === txt.id ? { ...t, color: val } : t));
+                            setTexts(nextTexts);
+                            pushStateSnapshot({ texts: nextTexts });
                           }}
                           className="w-full h-7 bg-transparent rounded cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-[10px]">
+                      <div>
+                        <span className="text-slate-400">Y Position</span>
+                        <input
+                          type="range"
+                          min={0.05}
+                          max={0.96}
+                          step={0.02}
+                          value={txt.y ?? 0.92}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            const nextTexts = texts.map((t) => (t.id === txt.id ? { ...t, y: val } : t));
+                            setTexts(nextTexts);
+                            pushStateSnapshot({ texts: nextTexts });
+                          }}
+                          className="w-full accent-purple-400"
+                        />
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Font Size ({txt.fontSize || 28})</span>
+                        <input
+                          type="range"
+                          min={16}
+                          max={64}
+                          step={2}
+                          value={txt.fontSize ?? 28}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            const nextTexts = texts.map((t) => (t.id === txt.id ? { ...t, fontSize: val } : t));
+                            setTexts(nextTexts);
+                            pushStateSnapshot({ texts: nextTexts });
+                          }}
+                          className="w-full accent-purple-400"
                         />
                       </div>
                     </div>
@@ -876,16 +1128,15 @@ export default function StudioEditorModal({
               </div>
             )}
 
-            {/* TAB: BORDERS & PAPER */}
+            {/* TAB: BORDERS, PAPER & SAVE OPTIONS */}
             {activeTab === 'borders' && (
               <div className="flex flex-col gap-3">
                 <h3 className="text-xs font-bold text-white uppercase tracking-wider">Paper & Styling</h3>
 
-                {/* Paper Color */}
                 <div>
                   <span className="text-[11px] font-bold text-slate-300 block mb-1.5">Paper Base Color</span>
                   <div className="grid grid-cols-4 gap-2">
-                    {PAPER_COLORS.map(p => (
+                    {PAPER_COLORS.map((p) => (
                       <button
                         key={p.id}
                         onClick={() => {
@@ -893,9 +1144,7 @@ export default function StudioEditorModal({
                           pushStateSnapshot({ paperColor: p.color }, true);
                         }}
                         className={`h-8 rounded-xl border flex items-center justify-center transition-all ${
-                          paperColor === p.color
-                            ? 'border-rose-500 scale-105 shadow-md'
-                            : 'border-white/10 hover:border-white/30'
+                          paperColor === p.color ? 'border-rose-500 scale-105 shadow-md' : 'border-white/10 hover:border-white/30'
                         }`}
                         style={{ backgroundColor: p.color }}
                         title={p.name}
@@ -908,11 +1157,10 @@ export default function StudioEditorModal({
                   </div>
                 </div>
 
-                {/* Paper Pattern */}
                 <div className="mt-2">
                   <span className="text-[11px] font-bold text-slate-300 block mb-1.5">Paper Texture</span>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {PAPER_PATTERNS.map(pat => (
+                    {PAPER_PATTERNS.map((pat) => (
                       <button
                         key={pat.id}
                         onClick={() => {
@@ -931,10 +1179,8 @@ export default function StudioEditorModal({
                   </div>
                 </div>
 
-                {/* Photo Slot Borders */}
                 <div className="mt-2 p-2.5 rounded-xl bg-black/40 border border-white/5 flex flex-col gap-2">
                   <span className="text-[11px] font-bold text-slate-300">Photo Slot Border</span>
-                  
                   <div className="flex flex-col gap-1">
                     <div className="flex justify-between text-[10px] text-slate-400">
                       <span>Border Width</span>
@@ -953,17 +1199,16 @@ export default function StudioEditorModal({
                       className="w-full accent-rose-500 cursor-pointer"
                     />
                   </div>
-
                   <div className="flex flex-col gap-1">
                     <div className="flex justify-between text-[10px] text-slate-400">
                       <span>Corner Radius</span>
-                      <span>{borders.radius || 14}px</span>
+                      <span>{borders.radius ?? 14}px</span>
                     </div>
                     <input
                       type="range"
                       min={0}
                       max={40}
-                      value={borders.radius || 14}
+                      value={borders.radius ?? 14}
                       onChange={(e) => {
                         const nextBorders = { ...borders, radius: Number(e.target.value) };
                         setBorders(nextBorders);
@@ -974,20 +1219,31 @@ export default function StudioEditorModal({
                   </div>
                 </div>
 
+                {sessionVideo && (
+                  <label className="flex items-center justify-between p-2.5 rounded-xl bg-black/40 border border-white/5 text-[11px] text-slate-300 cursor-pointer">
+                    <span>Save Live Recording Video with Project</span>
+                    <input
+                      type="checkbox"
+                      checked={includeVideoOnSave}
+                      onChange={(e) => setIncludeVideoOnSave(e.target.checked)}
+                      className="accent-rose-500 w-4 h-4"
+                    />
+                  </label>
+                )}
               </div>
             )}
 
           </div>
 
-          {/* ============================================================ */}
-          {/* CENTER: INTERACTIVE CANVAS STRIP PREVIEW */}
-          {/* ============================================================ */}
+          {/* CENTER: INTERACTIVE CANVAS STRIP PREVIEW (aspect matches active template) */}
           <div className="flex-1 bg-studio-950 p-4 flex items-center justify-center relative overflow-hidden">
-            <div className="relative h-full aspect-[1/2.83] rounded-2xl overflow-hidden shadow-[0_25px_60px_rgba(0,0,0,0.9)] border border-white/10">
-              <canvas
-                ref={canvasRef}
-                className="w-full h-full object-contain"
-              />
+            <div
+              className="relative max-h-full max-w-full h-full rounded-2xl overflow-hidden shadow-[0_25px_60px_rgba(0,0,0,0.9)] border border-white/10 flex items-center justify-center"
+              style={{
+                aspectRatio: `${currentTemplate?.exportWidth || 1200} / ${currentTemplate?.exportHeight || 3600}`,
+              }}
+            >
+              <canvas ref={canvasRef} className="w-full h-full object-contain" />
             </div>
           </div>
 

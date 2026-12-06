@@ -1,14 +1,17 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { playCountdownBeep, playShutterSound } from '../utils/audio.js';
 import { LiveSessionRecorder } from '../utils/liveSessionRecorder.js';
-import { calculateViewfinderCrop } from '../utils/geometry.js';
+import { calculateViewfinderCrop, resolveViewfinderAspectRatio } from '../utils/geometry.js';
 import { detectCapabilities } from '../utils/capabilities.js';
+import { CaptureSessionController } from '../utils/captureSession.js';
+import { createTrackedObjectUrl, revokeTrackedUrl } from '../utils/mediaManager.js';
 
 export function useCamera() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const cameraRequestIdRef = useRef(0);
-  const activeSessionAbortRef = useRef(false);
+  const captureControllerRef = useRef(new CaptureSessionController());
+  const activeLiveRecorderRef = useRef(null);
 
   const [stream, setStream] = useState(null);
   const [devices, setDevices] = useState([]);
@@ -148,23 +151,17 @@ export function useCamera() {
 
     let newStream = null;
 
-    // Quality resolution profile
-    let idealWidth = 1920;
-    let idealHeight = 1080;
-    if (captureQuality === 'max') {
-      idealWidth = 3840;
-      idealHeight = 2160;
-    } else if (captureQuality === 'auto') {
-      idealWidth = 1920;
-      idealHeight = 1080;
-    }
+    // Orientation-matched Quality resolution profile
+    const isLandscapeViewport =
+      typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
+    const idealLong = captureQuality === 'max' ? 3840 : 1920;
+    const idealShort = captureQuality === 'max' ? 2160 : 1080;
+    const idealWidth = isLandscapeViewport ? idealLong : idealShort;
+    const idealHeight = isLandscapeViewport ? idealShort : idealLong;
+
+    const targetDeviceId = selectedDeviceId || (framingMode === '0.5x' && ultraWideDeviceId ? ultraWideDeviceId : '');
 
     try {
-      let targetDeviceId = selectedDeviceId;
-      if (framingMode === '0.5x' && ultraWideDeviceId) {
-        targetDeviceId = ultraWideDeviceId;
-      }
-
       const constraints = {
         audio: false,
         video: targetDeviceId
@@ -178,14 +175,36 @@ export function useCamera() {
 
       newStream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err1) {
-      // Fallback 1: Try without exact resolution constraints
+      // Fallback 1: Preserve explicit device selection while relaxing resolution constraints!
       try {
-        newStream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: { facingMode },
-        });
+        if (targetDeviceId) {
+          newStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { deviceId: { exact: targetDeviceId } },
+          });
+        } else {
+          newStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode },
+          });
+        }
       } catch (err2) {
-        // Fallback 2: Basic generic video constraint
+        // Fallback 2: Only try generic camera when user did NOT explicitly lock a deviceId
+        if (selectedDeviceId) {
+          if (requestId !== cameraRequestIdRef.current) return;
+          const isPermDenied = err2.name === 'NotAllowedError' || err2.name === 'PermissionDeniedError';
+          setHasPermission(false);
+          setIsLoading(false);
+          setErrorDetails({
+            type: isPermDenied ? 'permission_denied' : 'device_unavailable',
+            message: isPermDenied
+              ? 'Camera permission was denied. Please allow camera permissions in browser settings.'
+              : 'The selected camera device is unavailable or disconnected. Choose another camera or reset to Default Cam.',
+          });
+          await refreshDevices();
+          return;
+        }
+
         try {
           newStream = await navigator.mediaDevices.getUserMedia({
             audio: false,
@@ -237,6 +256,17 @@ export function useCamera() {
         if (settings.width && settings.height) {
           setActiveResolution({ width: settings.width, height: settings.height });
         }
+
+        // Detect disconnect or permission revocation during active session
+        track.onended = () => {
+          if (streamRef.current === newStream && requestId === cameraRequestIdRef.current) {
+            setHasPermission(false);
+            setErrorDetails({
+              type: 'disconnected',
+              message: 'Camera stream ended or device was disconnected. Tap Retry to reconnect.',
+            });
+          }
+        };
       }
 
       await applyNativeZoomIfSupported(newStream, framingMode);
@@ -259,12 +289,54 @@ export function useCamera() {
     }
   }, [selectedDeviceId, facingMode, framingMode, ultraWideDeviceId, captureQuality, refreshDevices, applyNativeZoomIfSupported]);
 
-  // Initial mount lifecycle
+  // Initial mount & devicechange / visibility lifecycle
   useEffect(() => {
     startCamera();
 
+    const handleDeviceChange = () => {
+      refreshDevices();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        const activeTrack = streamRef.current?.getVideoTracks?.()?.[0];
+        if (!activeTrack || activeTrack.readyState === 'ended') {
+          startCamera();
+        } else if (videoRef.current && videoRef.current.paused) {
+          videoRef.current.play().catch(() => {});
+        }
+      }
+    };
+
+    let orientationTimer = null;
+    const handleOrientationChange = () => {
+      if (orientationTimer) clearTimeout(orientationTimer);
+      orientationTimer = setTimeout(() => {
+        if (captureControllerRef.current.isBusy()) return;
+        const vid = videoRef.current;
+        const vw = vid?.videoWidth || 0;
+        const vh = vid?.videoHeight || 0;
+        if (vw > 0 && vh > 0) {
+          const isStreamLandscape = vw >= vh;
+          const isNowLandscape = window.innerWidth >= window.innerHeight;
+          if (isStreamLandscape !== isNowLandscape) {
+            startCamera();
+          }
+        }
+      }, 350);
+    };
+
+    try {
+      navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      window.addEventListener('orientationchange', handleOrientationChange);
+    } catch (e) {}
+
     return () => {
       try {
+        if (orientationTimer) clearTimeout(orientationTimer);
+        navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        window.removeEventListener('orientationchange', handleOrientationChange);
         if (streamRef.current) {
           streamRef.current.getTracks().forEach(t => {
             try { t.stop(); } catch (e) {}
@@ -273,7 +345,7 @@ export function useCamera() {
         }
       } catch (e) {}
     };
-  }, [startCamera]);
+  }, [startCamera, refreshDevices]);
 
   // Flip front / rear camera
   const toggleFacingMode = useCallback(() => {
@@ -307,6 +379,13 @@ export function useCamera() {
     const video = videoRef.current;
     const track = streamRef.current?.getVideoTracks()?.[0];
 
+    const targetAspectRatio = resolveViewfinderAspectRatio({
+      clientWidth: video?.clientWidth || 0,
+      clientHeight: video?.clientHeight || 0,
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+    });
+
     // PATH 1: Native ImageCapture API (Highest Photographic Quality)
     if (typeof window !== 'undefined' && 'ImageCapture' in window && track && track.readyState === 'live') {
       try {
@@ -314,7 +393,7 @@ export function useCamera() {
         const photoBlob = await imageCapture.takePhoto();
 
         if (photoBlob && photoBlob.size > 0) {
-          const blobUrl = URL.createObjectURL(photoBlob);
+          const blobUrl = createTrackedObjectUrl(photoBlob, 'camera-capture-raw');
           const img = await new Promise((res, rej) => {
             const im = new Image();
             im.onload = () => res(im);
@@ -325,39 +404,53 @@ export function useCamera() {
           const nw = img.naturalWidth || img.width;
           const nh = img.naturalHeight || img.height;
 
-          // If mirrored or lensZoomScale is applied (e.g. 1x framing crop vs 0.5x wide),
-          // render to high-res canvas at native sensor resolution so the photo matches
-          // the exact framing shown in the viewfinder!
-          if (isMirrored || (lensZoomScale && lensZoomScale !== 1.0)) {
+          const crop = calculateViewfinderCrop(nw, nh, lensZoomScale, targetAspectRatio);
+          const needsAspectOrFraming =
+            isMirrored ||
+            (lensZoomScale && lensZoomScale !== 1.0) ||
+            crop.outputWidth !== nw ||
+            crop.outputHeight !== nh;
+
+          // Crop/transform at sensor resolution so orientation, mirror, and FOV match viewfinder
+          if (needsAspectOrFraming) {
             const highResCanvas = document.createElement('canvas');
-            highResCanvas.width = nw;
-            highResCanvas.height = nh;
+            highResCanvas.width = crop.outputWidth;
+            highResCanvas.height = crop.outputHeight;
             const hrCtx = highResCanvas.getContext('2d', { willReadFrequently: true });
 
             if (hrCtx) {
               hrCtx.save();
               if (isMirrored) {
-                hrCtx.translate(nw, 0);
+                hrCtx.translate(crop.outputWidth, 0);
                 hrCtx.scale(-1, 1);
               }
-              const crop = calculateViewfinderCrop(nw, nh, lensZoomScale);
-              hrCtx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, nw, nh);
+              hrCtx.drawImage(
+                img,
+                crop.sx,
+                crop.sy,
+                crop.sw,
+                crop.sh,
+                0,
+                0,
+                crop.outputWidth,
+                crop.outputHeight
+              );
               hrCtx.restore();
 
               const processedBlob = await new Promise((resolve) => {
-                highResCanvas.toBlob((b) => resolve(b), photoBlob.type || 'image/jpeg', 0.98);
+                highResCanvas.toBlob((b) => resolve(b), photoBlob.type || 'image/jpeg', 0.96);
               });
 
               if (processedBlob) {
-                URL.revokeObjectURL(blobUrl);
-                const processedUrl = URL.createObjectURL(processedBlob);
+                revokeTrackedUrl(blobUrl);
+                const processedUrl = createTrackedObjectUrl(processedBlob, 'camera-capture');
                 return {
                   id: `photo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
                   slotIndex,
                   blob: processedBlob,
                   dataUrl: processedUrl,
-                  width: nw,
-                  height: nh,
+                  width: crop.outputWidth,
+                  height: crop.outputHeight,
                   mimeType: processedBlob.type || 'image/jpeg',
                   captureMethod: 'image-capture-framed',
                   timestamp: Date.now(),
@@ -385,16 +478,18 @@ export function useCamera() {
       }
     }
 
-    // PATH 2: Native-resolution Canvas Frame Grab
+    // PATH 2: Native-resolution Canvas Frame Grab matched to Viewfinder Aspect Ratio
     try {
       if (!video) return null;
       const vw = video.videoWidth || 1920;
       const vh = video.videoHeight || 1080;
       if (vw <= 0 || vh <= 0) return null;
 
+      const crop = calculateViewfinderCrop(vw, vh, lensZoomScale, targetAspectRatio);
+
       const canvas = document.createElement('canvas');
-      canvas.width = vw;
-      canvas.height = vh;
+      canvas.width = crop.outputWidth;
+      canvas.height = crop.outputHeight;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
@@ -404,17 +499,15 @@ export function useCamera() {
         ctx.scale(-1, 1);
       }
 
-      // Exact crop matching viewfinder
-      const crop = calculateViewfinderCrop(vw, vh, lensZoomScale);
       ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, canvas.width, canvas.height);
       ctx.restore();
 
       const blob = await new Promise((resolve) => {
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.96);
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.95);
       });
 
       if (!blob) return null;
-      const blobUrl = URL.createObjectURL(blob);
+      const blobUrl = createTrackedObjectUrl(blob, 'camera-capture');
 
       return {
         id: `photo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -438,24 +531,25 @@ export function useCamera() {
   const grabFrame = capturePhoto;
 
   // Countdown & snap sequence for a single photo slot
-  const captureOneShotWithCountdown = useCallback(async (slotIndex, delaySec) => {
+  const captureOneShotWithCountdown = useCallback(async (slotIndex, delaySec, sessionId) => {
+    const controller = captureControllerRef.current;
     const delay = Math.max(0, delaySec ?? countdownDelay ?? 3);
 
     if (delay > 0) {
       for (let c = delay; c > 0; c--) {
-        if (activeSessionAbortRef.current) return null;
+        if (!controller.isCurrent(sessionId)) return null;
         setCountdown(c);
         try { playCountdownBeep(false); } catch (e) {}
         await new Promise(r => setTimeout(r, 950));
       }
 
-      if (activeSessionAbortRef.current) return null;
+      if (!controller.isCurrent(sessionId)) return null;
       setCountdown('Smile!');
       try { playCountdownBeep(true); } catch (e) {}
       await new Promise(r => setTimeout(r, 350));
     }
 
-    if (activeSessionAbortRef.current) return null;
+    if (!controller.isCurrent(sessionId)) return null;
 
     // Flash & Shutter
     setIsFlashing(true);
@@ -464,16 +558,30 @@ export function useCamera() {
     const photo = await capturePhoto(slotIndex);
 
     setTimeout(() => {
-      setIsFlashing(false);
+      if (controller.isCurrent(sessionId)) setIsFlashing(false);
     }, 220);
+
+    if (!controller.isCurrent(sessionId)) {
+      if (photo?.dataUrl) revokeTrackedUrl(photo.dataUrl);
+      return null;
+    }
 
     setCountdown(null);
     return photo;
   }, [countdownDelay, capturePhoto]);
 
-  // Cancel an active capture session cleanly
+  // Cancel an active capture session cleanly (invalidates session token & cleans recorder)
   const cancelCaptureSession = useCallback(() => {
-    activeSessionAbortRef.current = true;
+    captureControllerRef.current.cancel();
+    if (activeLiveRecorderRef.current) {
+      try {
+        activeLiveRecorderRef.current.cleanupTracks();
+        if (activeLiveRecorderRef.current.mediaRecorder?.state !== 'inactive') {
+          activeLiveRecorderRef.current.mediaRecorder.stop();
+        }
+      } catch (e) {}
+      activeLiveRecorderRef.current = null;
+    }
     setIsCapturingBurst(false);
     setCountdown(null);
     setIsFlashing(false);
@@ -481,45 +589,54 @@ export function useCamera() {
 
   // Retake an individual shot without losing the other slots
   const retakeSingleShot = useCallback(async (slotIndex) => {
-    if (isCapturingBurst) return null;
+    const controller = captureControllerRef.current;
+    const { acquired, sessionId } = controller.begin('retake');
+    if (!acquired) return null;
+
     setIsCapturingBurst(true);
-    activeSessionAbortRef.current = false;
     setActiveShotIndex(slotIndex);
 
     try {
-      const photo = await captureOneShotWithCountdown(slotIndex, countdownDelay);
-      return photo;
+      const photo = await captureOneShotWithCountdown(slotIndex, countdownDelay, sessionId);
+      return controller.isCurrent(sessionId) ? photo : null;
     } finally {
-      setIsCapturingBurst(false);
-      setCountdown(null);
-      setIsFlashing(false);
+      if (controller.finish(sessionId)) {
+        setIsCapturingBurst(false);
+        setCountdown(null);
+        setIsFlashing(false);
+      }
     }
-  }, [isCapturingBurst, countdownDelay, captureOneShotWithCountdown]);
+  }, [countdownDelay, captureOneShotWithCountdown]);
 
   // Burst capture sequence with Live Video Recording
   const startBurstCapture = useCallback(async (onPhotoCaptured, onComplete, activeFilterObj = null, totalShotsParam = null) => {
-    if (isCapturingBurst) return;
+    const controller = captureControllerRef.current;
+    const { acquired, sessionId } = controller.begin('burst');
+    if (!acquired) return;
 
     let liveRecorder = null;
     const totalShots = totalShotsParam || captureCount || 4;
-    activeSessionAbortRef.current = false;
 
     try {
       setIsCapturingBurst(true);
       setBurstProgress(0);
 
-      // Initialize live session video recorder matching exact camera resolution
+      // Initialize live session video recorder matched to visible viewfinder aspect ratio
       if (videoRef.current) {
-        const camW = videoRef.current.videoWidth || 1920;
-        const camH = videoRef.current.videoHeight || 1080;
+        const targetAspectRatio = resolveViewfinderAspectRatio({
+          clientWidth: videoRef.current.clientWidth || 0,
+          clientHeight: videoRef.current.clientHeight || 0,
+          viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
+          viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+        });
         liveRecorder = new LiveSessionRecorder({
           videoEl: videoRef.current,
           isMirrored,
           lensZoomScale,
+          targetAspectRatio,
           activeFilter: activeFilterObj,
-          width: camW,
-          height: camH,
         });
+        activeLiveRecorderRef.current = liveRecorder;
         liveRecorder.start();
       }
 
@@ -527,7 +644,7 @@ export function useCamera() {
       const capturedPhotos = new Array(totalShots).fill(null);
 
       for (let shot = 0; shot < totalShots; shot++) {
-        if (activeSessionAbortRef.current) break;
+        if (!controller.isCurrent(sessionId)) break;
 
         setActiveShotIndex(shot);
         setBurstProgress(shot);
@@ -547,7 +664,7 @@ export function useCamera() {
         const delay = Math.max(0, countdownDelay ?? 3);
         if (delay > 0) {
           for (let c = delay; c > 0; c--) {
-            if (activeSessionAbortRef.current) break;
+            if (!controller.isCurrent(sessionId)) break;
             setCountdown(c);
             if (liveRecorder) {
               liveRecorder.updateState({ countdown: c, isFlashing: false });
@@ -556,7 +673,7 @@ export function useCamera() {
             await new Promise(r => setTimeout(r, 950));
           }
 
-          if (activeSessionAbortRef.current) break;
+          if (!controller.isCurrent(sessionId)) break;
           setCountdown('Smile!');
           if (liveRecorder) {
             liveRecorder.updateState({ countdown: 'Smile!', isFlashing: false });
@@ -565,7 +682,7 @@ export function useCamera() {
           await new Promise(r => setTimeout(r, 350));
         }
 
-        if (activeSessionAbortRef.current) break;
+        if (!controller.isCurrent(sessionId)) break;
 
         // Screen flash & shutter sound
         setIsFlashing(true);
@@ -576,6 +693,11 @@ export function useCamera() {
 
         // Capture photo
         const photo = await capturePhoto(shot);
+        if (!controller.isCurrent(sessionId)) {
+          if (photo?.dataUrl) revokeTrackedUrl(photo.dataUrl);
+          break;
+        }
+
         if (photo) {
           capturedPhotos[shot] = photo;
           if (onPhotoCaptured) {
@@ -585,16 +707,18 @@ export function useCamera() {
 
         // Flash decay
         setTimeout(() => {
-          setIsFlashing(false);
-          if (liveRecorder) {
-            liveRecorder.updateState({ isFlashing: false });
+          if (controller.isCurrent(sessionId)) {
+            setIsFlashing(false);
+            if (liveRecorder) {
+              liveRecorder.updateState({ isFlashing: false });
+            }
           }
         }, 220);
 
         setCountdown(null);
 
         // Inter-shot breather
-        if (shot < totalShots - 1 && !activeSessionAbortRef.current) {
+        if (shot < totalShots - 1 && controller.isCurrent(sessionId)) {
           await new Promise(r => setTimeout(r, 800));
         }
       }
@@ -602,13 +726,22 @@ export function useCamera() {
       // Stop live video recorder
       let recordedVideo = null;
       if (liveRecorder) {
-        await new Promise(r => setTimeout(r, 500));
-        recordedVideo = await liveRecorder.stop();
+        if (controller.isCurrent(sessionId)) {
+          await new Promise(r => setTimeout(r, 500));
+          recordedVideo = await liveRecorder.stop();
+        } else {
+          liveRecorder.cleanupTracks();
+        }
+        if (activeLiveRecorderRef.current === liveRecorder) {
+          activeLiveRecorderRef.current = null;
+        }
       }
+
+      if (!controller.isCurrent(sessionId)) return;
 
       setBurstProgress(totalShots);
 
-      if (onComplete && !activeSessionAbortRef.current) {
+      if (onComplete) {
         try {
           onComplete(capturedPhotos, recordedVideo);
         } catch (compErr) {
@@ -621,12 +754,19 @@ export function useCamera() {
         try { await liveRecorder.stop(); } catch (e) {}
       }
     } finally {
-      setIsCapturingBurst(false);
-      setCountdown(null);
-      setIsFlashing(false);
-      activeSessionAbortRef.current = false;
+      if (controller.finish(sessionId)) {
+        setIsCapturingBurst(false);
+        setCountdown(null);
+        setIsFlashing(false);
+      }
     }
-  }, [isCapturingBurst, captureCount, countdownDelay, capturePhoto, isMirrored, lensZoomScale]);
+  }, [captureCount, countdownDelay, capturePhoto, isMirrored, lensZoomScale]);
+
+  const framingCapability = hasHardwareUltraWide
+    ? 'hardware-ultrawide'
+    : hasNativeZoomSupport
+      ? 'native-zoom'
+      : 'digital-crop';
 
   return {
     videoRef,
@@ -646,6 +786,7 @@ export function useCamera() {
     toggleLensMode: toggleFramingMode,
     hasHardwareUltraWide,
     hasNativeZoomSupport,
+    framingCapability,
     lensZoomScale,
     activeResolution,
     captureQuality,

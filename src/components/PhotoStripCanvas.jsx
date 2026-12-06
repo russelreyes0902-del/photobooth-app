@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { renderPhotoStrip } from '../utils/canvasCompositor';
+import { renderPhotoStrip } from '../utils/canvasCompositor.js';
+import { countCapturedPhotos } from '../utils/captureSession.js';
 import { RotateCcw, Sparkles, SlidersHorizontal, Download } from 'lucide-react';
 
 export default function PhotoStripCanvas({
   template,
   photos = [],
-  filterId = 'normal',
+  filterId = 'clean-original',
   filterIntensity = 100,
   adjustments = {},
   photoTransforms = {},
@@ -14,6 +15,7 @@ export default function PhotoStripCanvas({
   borders = { width: 0, color: '#ffffff', radius: 14 },
   stickers = [],
   texts = [],
+  eventMeta = null,
   onResetPhotos,
   onOpenEditor,
   onOpenExport,
@@ -45,6 +47,8 @@ export default function PhotoStripCanvas({
           borders,
           stickers,
           texts,
+          eventMeta,
+          isPreview: true,
           dateStamp: true,
         });
       } catch (err) {
@@ -59,10 +63,11 @@ export default function PhotoStripCanvas({
     return () => {
       isCancelled = true;
     };
-  }, [template, photos, filterId, filterIntensity, adjustments, photoTransforms, paperColor, paperPattern, borders, stickers, texts]);
+  }, [template, photos, filterId, filterIntensity, adjustments, photoTransforms, paperColor, paperPattern, borders, stickers, texts, eventMeta]);
 
-  const hasPhotos = Array.isArray(photos) && photos.length > 0;
-  const isComplete = Array.isArray(photos) && photos.length >= slotCount;
+  const filledCount = countCapturedPhotos(photos);
+  const hasPhotos = filledCount > 0;
+  const isComplete = filledCount >= slotCount;
 
   return (
     <div className="relative w-full h-full flex flex-col items-center justify-between p-3 bg-studio-900/90 backdrop-blur-md rounded-3xl border border-studio-700/60 shadow-xl overflow-hidden select-none">
@@ -74,7 +79,7 @@ export default function PhotoStripCanvas({
             Strip Preview
           </span>
           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/10 text-slate-300 font-mono">
-            {photos.length}/{slotCount}
+            {filledCount}/{slotCount}
           </span>
         </div>
 
@@ -93,8 +98,11 @@ export default function PhotoStripCanvas({
 
       {/* Main Canvas Display Area */}
       <div className="relative flex-1 w-full flex items-center justify-center p-2 min-h-0 overflow-hidden">
-        {/* Strip container with photobooth drop shadow */}
-        <div className="relative h-full max-h-full aspect-[1/2.83] rounded-2xl overflow-hidden shadow-[0_15px_35px_rgba(0,0,0,0.7)] border border-white/15 bg-studio-950 transition-all duration-300">
+        {/* Strip container matching active template aspect ratio */}
+        <div
+          className="relative h-full max-h-full max-w-full rounded-2xl overflow-hidden shadow-[0_15px_35px_rgba(0,0,0,0.7)] border border-white/15 bg-studio-950 transition-all duration-300"
+          style={{ aspectRatio: `${exportW} / ${exportH}` }}
+        >
           <canvas
             ref={canvasRef}
             className="w-full h-full object-contain"

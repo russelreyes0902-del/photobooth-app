@@ -1,17 +1,18 @@
-import { buildComposedFilterString, getInterpolatedTintColor } from './filters.js';
-import { calculateCoverCrop } from './geometry.js';
+import { decodePhotoToImage, isDataUrl } from './mediaManager.js';
+import { renderPhotoInSlot } from './photoRenderer.js';
 import { getStickerById, loadStickerImage } from './stickers.js';
 
-// Cache for loaded images by URL or source
-const imageCache = new Map();
+// Cache for template & branding overlays
+const overlayCache = new Map();
+const MAX_OVERLAY_CACHE = 24;
 
 /**
- * Loads and caches an image source with safety timeout
+ * Loads and caches a template or branding overlay image with safety timeout
  */
 export function loadTemplateImage(src) {
   if (!src) return Promise.resolve(null);
-  if (imageCache.has(src)) {
-    return Promise.resolve(imageCache.get(src));
+  if (overlayCache.has(src)) {
+    return Promise.resolve(overlayCache.get(src));
   }
   return new Promise((resolve) => {
     try {
@@ -25,7 +26,11 @@ export function loadTemplateImage(src) {
       img.onload = () => {
         clearTimeout(timer);
         try {
-          imageCache.set(src, img);
+          if (overlayCache.size >= MAX_OVERLAY_CACHE) {
+            const oldestKey = overlayCache.keys().next().value;
+            if (oldestKey) overlayCache.delete(oldestKey);
+          }
+          overlayCache.set(src, img);
         } catch (e) {}
         resolve(img);
       };
@@ -101,10 +106,9 @@ function drawBackgroundPattern(ctx, pattern, width, height) {
 }
 
 /**
- * Composites the photobooth strip onto an HTML5 canvas.
- * Handles flexible templates (1, 2, 3, 4, 6 cuts), per-photo adjustments,
- * transform (pan, zoom, rotate, mirror), stickers, multiple text layers, and borders.
- * Uses per-canvas sequence IDs to prevent cross-canvas rendering race conditions.
+ * Composites the photobooth strip onto an HTML5 canvas via offscreen buffer swap
+ * with per-canvas sequence IDs so superseded async renders never partially paint
+ * onto the visible canvas.
  */
 export async function renderPhotoStrip({
   canvas,
@@ -119,6 +123,7 @@ export async function renderPhotoStrip({
   borders = { width: 0, color: '#ffffff', radius: 14 },
   stickers = [],
   texts = [],
+  eventMeta = null,
   dateStamp = true,
   customFooterText = '',
   isPreview = false,
@@ -126,53 +131,44 @@ export async function renderPhotoStrip({
 }) {
   if (!canvas || !template) return null;
 
-  // Track per-canvas sequence ID to avoid cross-canvas invalidation
   canvas._renderSeqId = (canvas._renderSeqId || 0) + 1;
   const currentSeq = canvas._renderSeqId;
+  const isAborted = () => Boolean(cancelToken?.isCancelled || canvas._renderSeqId !== currentSeq);
 
   try {
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Failed to acquire canvas 2D rendering context');
-
     let exportW = template.exportWidth || 1200;
     let exportH = template.exportHeight || 3600;
 
-    // In preview mode, scale down buffer slightly for high-performance responsive redraws
     if (isPreview) {
       exportW = Math.round(exportW * 0.5);
       exportH = Math.round(exportH * 0.5);
     }
 
-    if (canvas.width !== exportW || canvas.height !== exportH) {
-      canvas.width = exportW;
-      canvas.height = exportH;
-    }
+    // Render onto offscreen canvas first so visible canvas never flickers or corrupts on cancellation
+    const offscreen = typeof document !== 'undefined' ? document.createElement('canvas') : canvas;
+    offscreen.width = exportW;
+    offscreen.height = exportH;
 
-    ctx.clearRect(0, 0, exportW, exportH);
+    const ctx = offscreen.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Failed to acquire canvas 2D rendering context');
 
-    // -------------------------------------------------------------
     // STEP 1: BACKGROUND COLOR & PATTERN
-    // -------------------------------------------------------------
     ctx.fillStyle = paperColor || template.defaultPaper || '#ffffff';
     ctx.fillRect(0, 0, exportW, exportH);
-
     drawBackgroundPattern(ctx, paperPattern, exportW, exportH);
 
-    // -------------------------------------------------------------
-    // STEP 2: DRAW PHOTOS INTO CUTOUT SLOTS
-    // -------------------------------------------------------------
+    // STEP 2: PRE-DECODE PHOTOS & DRAW CUTOUT SLOTS
     const scaleX = exportW / (template.baseWidth || 1200);
     const scaleY = exportH / (template.baseHeight || 3600);
-
-    const cutouts = Array.isArray(template.cutouts) && template.cutouts.length > 0
-      ? template.cutouts
-      : [];
-
+    const cutouts = Array.isArray(template.cutouts) && template.cutouts.length > 0 ? template.cutouts : [];
     const slotCount = template.slotCount || cutouts.length || 4;
 
-    for (let i = 0; i < slotCount; i++) {
-      if (cancelToken?.isCancelled || canvas._renderSeqId !== currentSeq) return null;
+    const decodedSlots = await Promise.all(
+      Array.from({ length: slotCount }).map((_, i) => decodePhotoToImage(photos[i]))
+    );
+    if (isAborted()) return null;
 
+    for (let i = 0; i < slotCount; i++) {
       const rawCutout = cutouts[i] || {
         x: 80,
         y: 120 + i * 700,
@@ -189,157 +185,44 @@ export async function renderPhotoStrip({
         radius: (borders?.radius ?? (rawCutout.radius || 12)) * scaleX,
       };
 
-      const photoItem = photos[i];
+      const imgObj = decodedSlots[i];
+      if (imgObj) {
+        const transform = photoTransforms[i] || {};
+        renderPhotoInSlot(ctx, imgObj, {
+          x: cutout.x,
+          y: cutout.y,
+          width: cutout.width,
+          height: cutout.height,
+          radius: cutout.radius,
+          transform,
+          filterId,
+          filterIntensity,
+          globalAdjustments: adjustments,
+        });
 
-      if (photoItem && (photoItem.img || photoItem.dataUrl || photoItem.blob)) {
-        let imgObj = photoItem.img;
-        if (!imgObj && photoItem.dataUrl) {
-          if (imageCache.has(photoItem.dataUrl)) {
-            imgObj = imageCache.get(photoItem.dataUrl);
-          } else {
-            imgObj = await new Promise((res) => {
-              try {
-                const im = new Image();
-                im.onload = () => {
-                  imageCache.set(photoItem.dataUrl, im);
-                  res(im);
-                };
-                im.onerror = () => res(null);
-                im.src = photoItem.dataUrl;
-              } catch (e) {
-                res(null);
-              }
-            });
-          }
-        }
-
-        if (imgObj) {
-          const transform = photoTransforms[i] || {};
-          const slotAdj = { ...adjustments, ...(transform.adjustments || {}) };
-
-          const cssFilter = buildComposedFilterString(filterId, filterIntensity, slotAdj);
-          const tintColor = getInterpolatedTintColor(filterId, filterIntensity);
-
+        // Photo slot border
+        if (borders?.width && borders.width > 0) {
           ctx.save();
           try {
-            // Clip to cutout path with rounded corners
+            ctx.strokeStyle = borders.color || '#ffffff';
+            ctx.lineWidth = borders.width * scaleX;
             ctx.beginPath();
             if (cutout.radius > 0 && typeof ctx.roundRect === 'function') {
               ctx.roundRect(cutout.x, cutout.y, cutout.width, cutout.height, cutout.radius);
             } else {
               ctx.rect(cutout.x, cutout.y, cutout.width, cutout.height);
             }
-            ctx.closePath();
-            ctx.clip();
-
-            // Apply unified filter
-            if (cssFilter && cssFilter !== 'none') {
-              ctx.filter = cssFilter;
-            }
-
-            // Calculate precise cover crop with pan, zoom, rotate
-            const crop = calculateCoverCrop({
-              sourceWidth: imgObj.naturalWidth || imgObj.width || imgObj.videoWidth,
-              sourceHeight: imgObj.naturalHeight || imgObj.height || imgObj.videoHeight,
-              targetWidth: cutout.width,
-              targetHeight: cutout.height,
-              zoom: transform.zoom || 1.0,
-              panX: transform.panX || 0,
-              panY: transform.panY || 0,
-              rotate: transform.rotate || 0,
-            });
-
-            // Mirror & rotation handling
-            if (transform.mirror || transform.rotate) {
-              ctx.save();
-              ctx.translate(cutout.x + cutout.width / 2, cutout.y + cutout.height / 2);
-              if (transform.mirror) ctx.scale(-1, 1);
-              if (transform.rotate) ctx.rotate((transform.rotate * Math.PI) / 180);
-              ctx.drawImage(
-                imgObj,
-                crop.sx,
-                crop.sy,
-                crop.sw,
-                crop.sh,
-                -cutout.width / 2,
-                -cutout.height / 2,
-                cutout.width,
-                cutout.height
-              );
-              ctx.restore();
-            } else {
-              ctx.drawImage(
-                imgObj,
-                crop.sx,
-                crop.sy,
-                crop.sw,
-                crop.sh,
-                cutout.x,
-                cutout.y,
-                cutout.width,
-                cutout.height
-              );
-            }
-
-            // Filter tint
-            if (tintColor) {
-              ctx.fillStyle = tintColor;
-              ctx.fillRect(cutout.x, cutout.y, cutout.width, cutout.height);
-            }
-
-            // Vignette effect
-            if (slotAdj.vignette && slotAdj.vignette > 0) {
-              const vigFactor = Math.min(1, slotAdj.vignette / 100);
-              const cx = cutout.x + cutout.width / 2;
-              const cy = cutout.y + cutout.height / 2;
-              const rad = Math.max(cutout.width, cutout.height) / 1.4;
-              const vigGrad = ctx.createRadialGradient(cx, cy, rad * 0.4, cx, cy, rad);
-              vigGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-              vigGrad.addColorStop(1, `rgba(0, 0, 0, ${(0.65 * vigFactor).toFixed(2)})`);
-              ctx.fillStyle = vigGrad;
-              ctx.fillRect(cutout.x, cutout.y, cutout.width, cutout.height);
-            }
-
-            // Film Grain effect
-            if (slotAdj.grain && slotAdj.grain > 0) {
-              const grainFactor = Math.min(1, slotAdj.grain / 100);
-              ctx.fillStyle = `rgba(0, 0, 0, ${(0.08 * grainFactor).toFixed(3)})`;
-              const gStep = 6;
-              for (let gy = cutout.y; gy < cutout.y + cutout.height; gy += gStep) {
-                for (let gx = cutout.x; gx < cutout.x + cutout.width; gx += gStep) {
-                  if ((gx * 3 + gy * 7) % 5 === 0) {
-                    ctx.fillRect(gx, gy, 1.5, 1.5);
-                  }
-                }
-              }
-            }
+            ctx.stroke();
           } finally {
             ctx.restore();
           }
-
-          // Photo slot border
-          if (borders?.width && borders.width > 0) {
-            ctx.save();
-            try {
-              ctx.strokeStyle = borders.color || '#ffffff';
-              ctx.lineWidth = borders.width * scaleX;
-              ctx.beginPath();
-              if (cutout.radius > 0 && typeof ctx.roundRect === 'function') {
-                ctx.roundRect(cutout.x, cutout.y, cutout.width, cutout.height, cutout.radius);
-              } else {
-                ctx.rect(cutout.x, cutout.y, cutout.width, cutout.height);
-              }
-              ctx.stroke();
-            } finally {
-              ctx.restore();
-            }
-          }
         }
       } else {
-        // Empty placeholder slot
+        // Empty placeholder slot (or missing media indicator)
+        const isMissing = Boolean(photos[i]?.isMissingMedia);
         ctx.save();
         try {
-          ctx.fillStyle = 'rgba(235, 230, 222, 0.45)';
+          ctx.fillStyle = isMissing ? 'rgba(244, 63, 94, 0.14)' : 'rgba(235, 230, 222, 0.45)';
           ctx.beginPath();
           if (cutout.radius > 0 && typeof ctx.roundRect === 'function') {
             ctx.roundRect(cutout.x, cutout.y, cutout.width, cutout.height, cutout.radius);
@@ -348,12 +231,12 @@ export async function renderPhotoStrip({
           }
           ctx.fill();
 
-          ctx.fillStyle = 'rgba(120, 110, 100, 0.35)';
-          ctx.font = `600 ${Math.round(36 * scaleX)}px 'Plus Jakarta Sans', sans-serif`;
+          ctx.fillStyle = isMissing ? 'rgba(244, 63, 94, 0.85)' : 'rgba(120, 110, 100, 0.4)';
+          ctx.font = `600 ${Math.round(32 * scaleX)}px 'Plus Jakarta Sans', sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(
-            `Shot 0${i + 1}`,
+            isMissing ? `Missing Photo 0${i + 1}` : `Shot 0${i + 1}`,
             cutout.x + cutout.width / 2,
             cutout.y + cutout.height / 2
           );
@@ -363,29 +246,50 @@ export async function renderPhotoStrip({
       }
     }
 
-    // -------------------------------------------------------------
-    // STEP 3: TEMPLATE OVERLAY (Frame PNG if available)
-    // -------------------------------------------------------------
+    // STEP 3: TEMPLATE OVERLAY (Frame PNG)
     if (template.src || template.fallbackSrc) {
-      ctx.save();
-      try {
-        ctx.filter = 'none';
-        let overlayImg = await loadTemplateImage(template.src);
-        if (!overlayImg && template.fallbackSrc) {
-          overlayImg = await loadTemplateImage(template.fallbackSrc);
-        }
-
-        if (overlayImg) {
+      let overlayImg = await loadTemplateImage(template.src);
+      if (isAborted()) return null;
+      if (!overlayImg && template.fallbackSrc) {
+        overlayImg = await loadTemplateImage(template.fallbackSrc);
+        if (isAborted()) return null;
+      }
+      if (overlayImg) {
+        ctx.save();
+        try {
+          ctx.filter = 'none';
           ctx.drawImage(overlayImg, 0, 0, exportW, exportH);
+        } finally {
+          ctx.restore();
         }
-      } finally {
-        ctx.restore();
       }
     }
 
-    // -------------------------------------------------------------
+    // STEP 3B: OPTIONAL EVENT BRANDING LOGO OVERLAY (PNG)
+    if (eventMeta?.logoDataUrl && isDataUrl(eventMeta.logoDataUrl)) {
+      const logoImg = await loadTemplateImage(eventMeta.logoDataUrl);
+      if (isAborted()) return null;
+      if (logoImg) {
+        ctx.save();
+        try {
+          const maxLogoW = exportW * 0.28;
+          const maxLogoH = 95 * scaleY;
+          const ratio = (logoImg.naturalWidth || 1) / (logoImg.naturalHeight || 1);
+          let lw = maxLogoW;
+          let lh = lw / ratio;
+          if (lh > maxLogoH) {
+            lh = maxLogoH;
+            lw = lh * ratio;
+          }
+          ctx.globalAlpha = 0.92;
+          ctx.drawImage(logoImg, (exportW - lw) / 2, exportH - lh - Math.round(92 * scaleY), lw, lh);
+        } finally {
+          ctx.restore();
+        }
+      }
+    }
+
     // STEP 4: STICKERS & DECORATIONS LAYER
-    // -------------------------------------------------------------
     if (Array.isArray(stickers) && stickers.length > 0) {
       const sortedStickers = [...stickers].sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
 
@@ -395,6 +299,7 @@ export async function renderPhotoStrip({
         if (!stickerDef) continue;
 
         const stickerImg = await loadStickerImage(stickerDef);
+        if (isAborted()) return null;
         if (stickerImg) {
           ctx.save();
           try {
@@ -402,12 +307,9 @@ export async function renderPhotoStrip({
             const posY = (st.y ?? 0.5) * exportH;
             const size = (st.size ?? 120) * scaleX;
             const rot = ((st.rotation ?? 0) * Math.PI) / 180;
-            const opacity = st.opacity ?? 1.0;
-
-            ctx.globalAlpha = opacity;
+            ctx.globalAlpha = st.opacity ?? 1.0;
             ctx.translate(posX, posY);
             if (rot !== 0) ctx.rotate(rot);
-
             ctx.drawImage(stickerImg, -size / 2, -size / 2, size, size);
           } finally {
             ctx.restore();
@@ -416,9 +318,7 @@ export async function renderPhotoStrip({
       }
     }
 
-    // -------------------------------------------------------------
     // STEP 5: CUSTOM TEXT ELEMENTS
-    // -------------------------------------------------------------
     if (Array.isArray(texts) && texts.length > 0) {
       for (const txt of texts) {
         if (!txt || !txt.text) continue;
@@ -459,22 +359,42 @@ export async function renderPhotoStrip({
       }
     }
 
-    // -------------------------------------------------------------
-    // STEP 6: FOOTER TIMESTAMP & BRANDING
-    // -------------------------------------------------------------
-    if (dateStamp || customFooterText) {
+    // STEP 6: FOOTER TIMESTAMP & EVENT BRANDING
+    if (dateStamp || customFooterText || eventMeta?.eventName || eventMeta?.clientNames || eventMeta?.hashtag) {
       ctx.save();
       try {
         const now = new Date();
-        const formattedDate = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
-        const text = customFooterText || `${formattedDate}  •  RETROBOOTH STUDIO`;
+        const formattedDate =
+          eventMeta?.eventDate ||
+          `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
 
-        ctx.fillStyle = template.id === 'classic-film' ? 'rgba(220, 185, 120, 0.85)' : 'rgba(50, 50, 60, 0.75)';
+        const eventLabel = [eventMeta?.clientNames || eventMeta?.eventName, formattedDate, eventMeta?.hashtag]
+          .filter(Boolean)
+          .join('  •  ');
+        const text = customFooterText || eventMeta?.footerText || (eventLabel || `${formattedDate}  •  RETROBOOTH STUDIO`);
+
+        const isDarkBg = paperColor === '#101216' || template.id === 'classic-film';
+        ctx.fillStyle = isDarkBg ? 'rgba(226, 200, 150, 0.9)' : 'rgba(50, 50, 60, 0.8)';
         ctx.font = `700 ${Math.round(24 * scaleX)}px 'Space Grotesk', 'Plus Jakarta Sans', sans-serif`;
         ctx.textAlign = 'center';
-        ctx.fillText(text, exportW / 2, exportH - Math.round(55 * scaleY));
+        ctx.fillText(text, exportW / 2, exportH - Math.round(52 * scaleY));
       } finally {
         ctx.restore();
+      }
+    }
+
+    if (isAborted()) return null;
+
+    // Atomic copy from offscreen buffer onto target visible canvas
+    if (offscreen !== canvas) {
+      if (canvas.width !== exportW || canvas.height !== exportH) {
+        canvas.width = exportW;
+        canvas.height = exportH;
+      }
+      const targetCtx = canvas.getContext('2d', { willReadFrequently: true });
+      if (targetCtx) {
+        targetCtx.clearRect(0, 0, exportW, exportH);
+        targetCtx.drawImage(offscreen, 0, 0);
       }
     }
 

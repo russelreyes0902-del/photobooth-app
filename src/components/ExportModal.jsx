@@ -2,9 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { renderPhotoStrip } from '../utils/canvasCompositor.js';
 import { createAnimatedGif } from '../utils/gifGenerator.js';
-import { createExportVideo, VIDEO_RESOLUTIONS, verifyVideoBlob } from '../utils/videoGenerator.js';
+import { createExportVideo, VIDEO_RESOLUTIONS, verifyVideoBlob, getExtensionForVideoMime } from '../utils/videoGenerator.js';
 import { FILTERS } from '../utils/filters.js';
 import { playCelebrationSound } from '../utils/audio.js';
+import { revokeTrackedUrl } from '../utils/mediaManager.js';
 import { 
   X, 
   Download, 
@@ -21,6 +22,7 @@ import {
   Smartphone,
   Eye,
   RotateCw,
+  QrCode,
 } from 'lucide-react';
 
 /**
@@ -56,7 +58,7 @@ export default function ExportModal({
   template,
   photos = [],
   sessionVideo = null,
-  filterId: initialFilterId = 'normal',
+  filterId: initialFilterId = 'clean-original',
   filterIntensity: initialFilterIntensity = 100,
   adjustments: initialAdjustments = {},
   photoTransforms: initialPhotoTransforms = {},
@@ -65,8 +67,10 @@ export default function ExportModal({
   borders = { width: 0, color: '#ffffff', radius: 14 },
   stickers = [],
   texts = [],
+  eventMeta = null,
   onUpdateFilter,
   onOpenPrintStudio,
+  onOpenGuestDelivery,
 }) {
   const [activeTab, setActiveTab] = useState('strip'); // 'strip' | 'video' | 'gif'
   const [filterId, setFilterId] = useState(initialFilterId);
@@ -98,65 +102,95 @@ export default function ExportModal({
   const canvasRef = useRef(null);
   const videoElemRef = useRef(null);
   const activeGifUrlRef = useRef(null);
-  const activeVideoUrlRef = useRef(null);
+  const ownedSlideshowVideoUrlRef = useRef(null);
+  const gifRequestIdRef = useRef(0);
+  const videoRequestIdRef = useRef(0);
 
-  // Sync initial filterId
+  // Compute dependency signature so stale GIF/Video exports never survive photo/edit switches
+  const exportSourceSignature = JSON.stringify({
+    photos: (photos || []).map((p) => (p ? `${p.id || ''}:${Boolean(p.dataUrl)}:${p.timestamp || ''}` : 'null')),
+    filterId,
+    filterIntensity,
+    adjustments: initialAdjustments,
+    photoTransforms: initialPhotoTransforms,
+    videoResolution,
+  });
+
+  // Sync initial filterId & reset video source preference when sessionVideo changes
   useEffect(() => {
     setFilterId(initialFilterId);
     setFilterIntensity(initialFilterIntensity);
   }, [initialFilterId, initialFilterIntensity]);
 
-  // Sync live session video if provided by camera
   useEffect(() => {
-    if (sessionVideo && sessionVideo.url) {
-      if (videoSourceMode === 'live') {
-        setVideoUrl(sessionVideo.url);
-        setVideoBlob(sessionVideo.blob);
-        setVideoExt(sessionVideo.ext || 'mp4');
-        activeVideoUrlRef.current = sessionVideo.url;
+    setVideoSourceMode(sessionVideo?.url ? 'live' : 'slideshow');
+  }, [sessionVideo?.url]);
 
-        if (sessionVideo.blob) {
-          verifyVideoBlob(sessionVideo.blob)
-            .then((meta) => {
-              setVideoMetadata({
-                width: meta.width || sessionVideo.width || 1920,
-                height: meta.height || sessionVideo.height || 1080,
-                duration: meta.duration || 0,
-                sizeBytes: sessionVideo.blob.size,
-                mimeType: sessionVideo.blob.type,
-                type: 'Live Camera Recording (Countdown & Photos)',
-              });
-            })
-            .catch(() => {});
-        }
+  // Sync live session video if selected
+  useEffect(() => {
+    if (videoSourceMode === 'live' && sessionVideo && sessionVideo.url) {
+      setVideoUrl(sessionVideo.url);
+      setVideoBlob(sessionVideo.blob);
+      const ext = sessionVideo.ext || getExtensionForVideoMime(sessionVideo.mimeType || sessionVideo.blob?.type);
+      setVideoExt(ext);
+
+      if (sessionVideo.blob) {
+        verifyVideoBlob(sessionVideo.blob)
+          .then((meta) => {
+            setVideoMetadata({
+              width: meta.width || sessionVideo.width || 1920,
+              height: meta.height || sessionVideo.height || 1080,
+              duration: meta.duration || sessionVideo.durationSec || 0,
+              sizeBytes: sessionVideo.blob.size,
+              mimeType: sessionVideo.blob.type,
+              type: 'Live Camera Recording (Countdown & Photos)',
+            });
+          })
+          .catch(() => {});
       }
     }
   }, [sessionVideo, videoSourceMode]);
 
-  // Invalidate generated media when source photos or filter changes
+  // Invalidate modal-generated GIF and Slideshow Video whenever source photos, transforms, or filters change!
   useEffect(() => {
-    if (gifUrl) {
-      try { URL.revokeObjectURL(gifUrl); } catch (e) {}
-      setGifUrl(null);
+    gifRequestIdRef.current += 1;
+    if (activeGifUrlRef.current) {
+      revokeTrackedUrl(activeGifUrlRef.current);
+      try { URL.revokeObjectURL(activeGifUrlRef.current); } catch (e) {}
       activeGifUrlRef.current = null;
     }
-  }, [photos, filterId, filterIntensity]);
+    setGifUrl(null);
+    setIsGeneratingGif(false);
 
-  // Cleanup object URLs on unmount
+    if (videoSourceMode === 'slideshow') {
+      videoRequestIdRef.current += 1;
+      if (ownedSlideshowVideoUrlRef.current) {
+        try { URL.revokeObjectURL(ownedSlideshowVideoUrlRef.current); } catch (e) {}
+        ownedSlideshowVideoUrlRef.current = null;
+      }
+      setVideoUrl(null);
+      setVideoBlob(null);
+      setVideoMetadata(null);
+      setIsGeneratingVideo(false);
+    }
+  }, [exportSourceSignature]);
+
+  // Clean up only modal-owned URLs on modal unmount (never revoke sessionVideo.url owned by App!)
   useEffect(() => {
     return () => {
       if (activeGifUrlRef.current) {
         try { URL.revokeObjectURL(activeGifUrlRef.current); } catch (e) {}
+      }
+      if (ownedSlideshowVideoUrlRef.current) {
+        try { URL.revokeObjectURL(ownedSlideshowVideoUrlRef.current); } catch (e) {}
       }
     };
   }, []);
 
   // Confetti celebration when modal opens
   useEffect(() => {
-    if (isOpen && photos.length >= 1) {
-      try {
-        playCelebrationSound();
-      } catch (e) {}
+    if (isOpen && photos.filter(Boolean).length >= 1) {
+      try { playCelebrationSound(); } catch (e) {}
       try {
         confetti({
           particleCount: 80,
@@ -166,9 +200,9 @@ export default function ExportModal({
         });
       } catch (err) {}
     }
-  }, [isOpen, photos.length]);
+  }, [isOpen]);
 
-  // Re-render strip when filter, text, or template changes
+  // Re-render strip when filter, text, transforms, or template changes
   useEffect(() => {
     if (!isOpen || !canvasRef.current || !template) return;
     const cancelToken = { isCancelled: false };
@@ -186,6 +220,7 @@ export default function ExportModal({
       borders,
       stickers,
       texts,
+      eventMeta,
       dateStamp: true,
       customFooterText: customText,
       cancelToken,
@@ -196,12 +231,12 @@ export default function ExportModal({
     return () => {
       cancelToken.isCancelled = true;
     };
-  }, [isOpen, template, photos, filterId, filterIntensity, initialAdjustments, initialPhotoTransforms, paperColor, paperPattern, borders, stickers, texts, customText]);
+  }, [isOpen, template, photos, filterId, filterIntensity, initialAdjustments, initialPhotoTransforms, paperColor, paperPattern, borders, stickers, texts, eventMeta, customText]);
 
-  // Generate GIF when GIF tab is opened
+  // Generate GIF when GIF tab is opened (guarded by monotonic request ID)
   useEffect(() => {
-    if (isOpen && activeTab === 'gif' && !gifUrl && photos.length > 0) {
-      let isCancelled = false;
+    if (isOpen && activeTab === 'gif' && !gifUrl && photos.filter(Boolean).length > 0) {
+      const reqId = ++gifRequestIdRef.current;
       const generate = async () => {
         setIsGeneratingGif(true);
         setGifProgress(10);
@@ -212,36 +247,39 @@ export default function ExportModal({
             filterId,
             filterIntensity,
             adjustments: initialAdjustments,
+            photoTransforms: initialPhotoTransforms,
             width: 540,
             height: 405,
             frameDelayMs: 500,
             onProgress: (p) => {
-              if (!isCancelled) setGifProgress(p);
+              if (reqId === gifRequestIdRef.current) setGifProgress(p);
             },
           });
-          if (!isCancelled && res) {
-            setGifUrl(res.url);
+          if (reqId !== gifRequestIdRef.current) {
+            if (res?.url) try { URL.revokeObjectURL(res.url); } catch (e) {}
+            return;
+          }
+          if (res) {
             activeGifUrlRef.current = res.url;
+            setGifUrl(res.url);
           }
         } catch (err) {
           console.error('Failed to create GIF safely:', err);
-          if (!isCancelled) {
-            setErrorMessage('Unable to encode animated GIF. Please try again.');
+          if (reqId === gifRequestIdRef.current) {
+            setErrorMessage(err?.message || 'Unable to encode animated GIF. Please try again.');
           }
         } finally {
-          if (!isCancelled) setIsGeneratingGif(false);
+          if (reqId === gifRequestIdRef.current) setIsGeneratingGif(false);
         }
       };
       generate();
-      return () => {
-        isCancelled = true;
-      };
     }
-  }, [isOpen, activeTab, gifUrl, photos, filterId, filterIntensity, initialAdjustments]);
+  }, [isOpen, activeTab, gifUrl, exportSourceSignature]);
 
-  // Generate Slideshow Video with user-selected resolution
+  // Generate Slideshow Video with user-selected resolution (guarded by monotonic request ID)
   const handleGenerateSlideshowVideo = async (targetPreset = videoResolution) => {
-    if (!photos || photos.length === 0) return;
+    if (!photos || photos.filter(Boolean).length === 0) return;
+    const reqId = ++videoRequestIdRef.current;
     setIsGeneratingVideo(true);
     setVideoProgress(5);
     setErrorMessage(null);
@@ -251,16 +289,27 @@ export default function ExportModal({
         filterId,
         filterIntensity,
         adjustments: initialAdjustments,
+        photoTransforms: initialPhotoTransforms,
         resolutionPreset: targetPreset,
         durationSec: 4,
-        onProgress: (p) => setVideoProgress(p),
+        onProgress: (p) => {
+          if (reqId === videoRequestIdRef.current) setVideoProgress(p);
+        },
       });
 
+      if (reqId !== videoRequestIdRef.current) {
+        if (res?.url) try { URL.revokeObjectURL(res.url); } catch (e) {}
+        return;
+      }
+
       if (res) {
+        if (ownedSlideshowVideoUrlRef.current) {
+          try { URL.revokeObjectURL(ownedSlideshowVideoUrlRef.current); } catch (e) {}
+        }
+        ownedSlideshowVideoUrlRef.current = res.url;
         setVideoUrl(res.url);
         setVideoBlob(res.blob);
-        setVideoExt(res.ext || 'mp4');
-        activeVideoUrlRef.current = res.url;
+        setVideoExt(res.ext || getExtensionForVideoMime(res.mimeType));
         setVideoMetadata({
           width: res.width,
           height: res.height,
@@ -272,9 +321,11 @@ export default function ExportModal({
       }
     } catch (err) {
       console.error('Failed to create slideshow video safely:', err);
-      setErrorMessage('Unable to encode video.');
+      if (reqId === videoRequestIdRef.current) {
+        setErrorMessage(err?.message || 'Unable to encode video.');
+      }
     } finally {
-      setIsGeneratingVideo(false);
+      if (reqId === videoRequestIdRef.current) setIsGeneratingVideo(false);
     }
   };
 
@@ -284,12 +335,12 @@ export default function ExportModal({
       if (videoSourceMode === 'live' && sessionVideo?.url) {
         setVideoUrl(sessionVideo.url);
         setVideoBlob(sessionVideo.blob);
-        setVideoExt(sessionVideo.ext || 'mp4');
-      } else if (!videoUrl && photos.length > 0) {
+        setVideoExt(sessionVideo.ext || getExtensionForVideoMime(sessionVideo.mimeType));
+      } else if (videoSourceMode === 'slideshow' && !videoUrl && photos.filter(Boolean).length > 0 && !isGeneratingVideo) {
         handleGenerateSlideshowVideo(videoResolution);
       }
     }
-  }, [isOpen, activeTab, videoSourceMode, sessionVideo]);
+  }, [isOpen, activeTab, videoSourceMode, sessionVideo, videoUrl, isGeneratingVideo]);
 
   // Switch between Live Recording & Slideshow Video
   const handleSelectVideoMode = (mode) => {
@@ -297,14 +348,14 @@ export default function ExportModal({
     if (mode === 'live' && sessionVideo) {
       setVideoUrl(sessionVideo.url);
       setVideoBlob(sessionVideo.blob);
-      setVideoExt(sessionVideo.ext || 'mp4');
+      setVideoExt(sessionVideo.ext || getExtensionForVideoMime(sessionVideo.mimeType));
       if (sessionVideo.blob) {
         verifyVideoBlob(sessionVideo.blob)
           .then((meta) => {
             setVideoMetadata({
               width: meta.width || sessionVideo.width || 1920,
               height: meta.height || sessionVideo.height || 1080,
-              duration: meta.duration || 0,
+              duration: meta.duration || sessionVideo.durationSec || 0,
               sizeBytes: sessionVideo.blob.size,
               mimeType: sessionVideo.blob.type,
               type: 'Live Camera Recording (Countdown & Photos)',
@@ -313,6 +364,11 @@ export default function ExportModal({
           .catch(() => {});
       }
     } else if (mode === 'slideshow') {
+      if (ownedSlideshowVideoUrlRef.current) {
+        try { URL.revokeObjectURL(ownedSlideshowVideoUrlRef.current); } catch (e) {}
+        ownedSlideshowVideoUrlRef.current = null;
+      }
+      setVideoUrl(null);
       handleGenerateSlideshowVideo(videoResolution);
     }
   };
@@ -675,7 +731,10 @@ export default function ExportModal({
           {/* PREVIEW CONTAINER */}
           <div className="relative flex-1 w-full flex flex-col items-center justify-center min-h-0 overflow-hidden">
             {activeTab === 'strip' ? (
-              <div className="relative h-full aspect-[1/2.83] rounded-2xl overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.8)] border border-white/20">
+              <div
+                className="relative h-full max-h-full max-w-full rounded-2xl overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.8)] border border-white/20"
+                style={{ aspectRatio: `${template?.exportWidth || 1200} / ${template?.exportHeight || 3600}` }}
+              >
                 <canvas
                   ref={canvasRef}
                   className="w-full h-full object-contain"
@@ -928,7 +987,7 @@ export default function ExportModal({
                   </button>
                 </div>
 
-                {/* Print Studio Button */}
+                {/* Print Studio & QR Delivery Buttons */}
                 <button
                   onClick={() => {
                     if (onOpenPrintStudio && canvasRef.current) {
@@ -940,6 +999,16 @@ export default function ExportModal({
                   <Printer className="w-4 h-4 text-accent-amber" />
                   <span>Print Studio (4×6" / A4 / 300 DPI)</span>
                 </button>
+
+                {onOpenGuestDelivery && (
+                  <button
+                    onClick={() => onOpenGuestDelivery(canvasRef.current)}
+                    className="w-full py-2.5 px-3 bg-studio-800 hover:bg-studio-700 text-slate-200 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 border border-white/10 active:scale-[0.98]"
+                  >
+                    <QrCode className="w-4 h-4 text-emerald-400" />
+                    <span>Guest QR Delivery & Guestbook</span>
+                  </button>
+                )}
               </>
             ) : activeTab === 'video' ? (
               <button

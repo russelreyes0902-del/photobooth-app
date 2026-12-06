@@ -1,19 +1,21 @@
 import { getOptimalVideoMimeType } from './capabilities.js';
-import { calculateTargetBitrate, verifyVideoBlob } from './videoGenerator.js';
+import { calculateTargetBitrate, verifyVideoBlob, getExtensionForVideoMime } from './videoGenerator.js';
 import { calculateViewfinderCrop } from './geometry.js';
 
 export class LiveSessionRecorder {
-  constructor({ videoEl, isMirrored = true, lensZoomScale = 1.0, activeFilter = null, width, height }) {
+  constructor({ videoEl, isMirrored = true, lensZoomScale = 1.0, targetAspectRatio = null, activeFilter = null, width, height }) {
     this.videoEl = videoEl;
     this.isMirrored = isMirrored;
     this.lensZoomScale = lensZoomScale || 1.0;
+    this.targetAspectRatio = targetAspectRatio || null;
     this.activeFilter = activeFilter;
 
-    // Match exact camera photo resolution
+    // Match exact viewfinder-cropped camera photo resolution
     const camW = videoEl?.videoWidth || 1920;
     const camH = videoEl?.videoHeight || 1080;
-    this.width = width || camW;
-    this.height = height || camH;
+    const initialCrop = calculateViewfinderCrop(camW, camH, this.lensZoomScale, this.targetAspectRatio);
+    this.width = width || initialCrop.outputWidth;
+    this.height = height || initialCrop.outputHeight;
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.width;
@@ -111,7 +113,12 @@ export class LiveSessionRecorder {
           ctx.filter = this.activeFilter.cssFilter;
         }
 
-        const crop = calculateViewfinderCrop(this.videoEl.videoWidth, this.videoEl.videoHeight, this.lensZoomScale);
+        const crop = calculateViewfinderCrop(
+          this.videoEl.videoWidth,
+          this.videoEl.videoHeight,
+          this.lensZoomScale,
+          this.targetAspectRatio
+        );
         ctx.drawImage(this.videoEl, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, w, h);
         ctx.restore();
 
@@ -235,7 +242,7 @@ export class LiveSessionRecorder {
             }));
 
             const url = URL.createObjectURL(blob);
-            const ext = this.mimeInfo?.ext || 'mp4';
+            const ext = getExtensionForVideoMime(mime);
 
             resolve({
               blob,

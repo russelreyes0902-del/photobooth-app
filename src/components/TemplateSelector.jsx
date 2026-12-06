@@ -1,7 +1,8 @@
 import React, { useRef, useState } from 'react';
-import { BUILTIN_TEMPLATES, PAPER_COLORS, TEMPLATE_CATEGORIES } from '../utils/templates';
-import { Sparkles, Upload, Check, AlertCircle, Trash2 } from 'lucide-react';
-import { saveCustomTemplate, deleteCustomTemplate } from '../utils/storage';
+import { BUILTIN_TEMPLATES, PAPER_COLORS, TEMPLATE_CATEGORIES } from '../utils/templates.js';
+import { Sparkles, Upload, Check, AlertCircle, Trash2, Layers } from 'lucide-react';
+import { saveCustomTemplate, deleteCustomTemplate } from '../utils/storage.js';
+import { validateUploadedImageFile, revokeTrackedUrl } from '../utils/mediaManager.js';
 
 export default function TemplateSelector({
   selectedTemplateId,
@@ -11,6 +12,7 @@ export default function TemplateSelector({
   customTemplates = [],
   onAddCustomTemplate,
   onDeleteCustomTemplate,
+  onOpenFrameDesigner,
 }) {
   const fileInputRef = useRef(null);
   const [uploadError, setUploadError] = useState(null);
@@ -29,17 +31,15 @@ export default function TemplateSelector({
       const file = e.target.files?.[0];
       if (!file) return;
 
-      if (!file.type.startsWith('image/')) {
-        setUploadError('Please select a valid image file (PNG, WEBP, JPG).');
-        setTimeout(() => setUploadError(null), 3000);
+      const validation = await validateUploadedImageFile(file, {
+        maxSizeBytes: 25 * 1024 * 1024,
+      });
+      if (!validation.valid) {
+        setUploadError(validation.error);
+        setTimeout(() => setUploadError(null), 3500);
         return;
       }
-
-      if (file.size > 25 * 1024 * 1024) {
-        setUploadError('Image size exceeds 25MB limit.');
-        setTimeout(() => setUploadError(null), 3000);
-        return;
-      }
+      if (validation.objectUrl) revokeTrackedUrl(validation.objectUrl);
 
       const reader = new FileReader();
       reader.onload = async (event) => {
@@ -53,22 +53,21 @@ export default function TemplateSelector({
             slotCount: 4,
             layout: 'strip',
             src: dataUrl,
-            baseWidth: 707,
-            baseHeight: 2000,
+            baseWidth: validation.width || 707,
+            baseHeight: validation.height || 2000,
             exportWidth: 1200,
-            exportHeight: 3395,
+            exportHeight: Math.round(1200 * ((validation.height || 2000) / (validation.width || 707))),
             tag: 'Custom',
             accentColor: '#ec4899',
             defaultPaper: '#ffffff',
             cutouts: [
-              { index: 0, x: 43, y: 71, width: 621, height: 373, radius: 10 },
-              { index: 1, x: 43, y: 469, width: 621, height: 373, radius: 10 },
-              { index: 2, x: 43, y: 866, width: 621, height: 374, radius: 10 },
-              { index: 3, x: 43, y: 1264, width: 621, height: 374, radius: 10 },
+              { index: 0, x: Math.round((validation.width || 707) * 0.06), y: Math.round((validation.height || 2000) * 0.035), width: Math.round((validation.width || 707) * 0.88), height: Math.round((validation.height || 2000) * 0.186), radius: 10 },
+              { index: 1, x: Math.round((validation.width || 707) * 0.06), y: Math.round((validation.height || 2000) * 0.234), width: Math.round((validation.width || 707) * 0.88), height: Math.round((validation.height || 2000) * 0.186), radius: 10 },
+              { index: 2, x: Math.round((validation.width || 707) * 0.06), y: Math.round((validation.height || 2000) * 0.433), width: Math.round((validation.width || 707) * 0.88), height: Math.round((validation.height || 2000) * 0.187), radius: 10 },
+              { index: 3, x: Math.round((validation.width || 707) * 0.06), y: Math.round((validation.height || 2000) * 0.632), width: Math.round((validation.width || 707) * 0.88), height: Math.round((validation.height || 2000) * 0.187), radius: 10 },
             ],
           };
 
-          // Save to IndexedDB
           await saveCustomTemplate(newTemplate);
 
           if (onAddCustomTemplate) onAddCustomTemplate(newTemplate);
@@ -111,15 +110,27 @@ export default function TemplateSelector({
             Frame Templates
           </h3>
         </div>
-        <button
-          onClick={() => {
-            try { fileInputRef.current?.click(); } catch (e) {}
-          }}
-          className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white rounded-xl border border-white/10 transition-all active:scale-95"
-        >
-          <Upload className="w-3.5 h-3.5 text-accent-cyan" />
-          <span>Upload Frame</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          {onOpenFrameDesigner && (
+            <button
+              onClick={onOpenFrameDesigner}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-purple-500/15 hover:bg-purple-500/25 text-purple-200 rounded-xl border border-purple-500/30 transition-all active:scale-95"
+              title="Open Custom Frame & Slot Designer"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Design</span>
+            </button>
+          )}
+          <button
+            onClick={() => {
+              try { fileInputRef.current?.click(); } catch (e) {}
+            }}
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white rounded-xl border border-white/10 transition-all active:scale-95"
+          >
+            <Upload className="w-3.5 h-3.5 text-accent-cyan" />
+            <span>Upload</span>
+          </button>
+        </div>
         <input
           ref={fileInputRef}
           type="file"
