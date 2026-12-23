@@ -742,7 +742,15 @@ export default function ExportModal({
               </div>
             ) : activeTab === 'video' ? (
               <div className="relative flex-1 w-full max-w-sm flex flex-col items-center justify-center min-h-0">
-                <div className="relative w-full aspect-[3/4] max-h-[70vh] rounded-2xl overflow-hidden shadow-2xl border border-white/20 bg-black flex items-center justify-center">
+                <div
+                  className="relative w-full max-h-[70vh] rounded-2xl overflow-hidden shadow-2xl border border-white/20 bg-black flex items-center justify-center"
+                  style={{
+                    aspectRatio:
+                      videoMetadata?.width && videoMetadata?.height
+                        ? `${videoMetadata.width} / ${videoMetadata.height}`
+                        : '4 / 3',
+                  }}
+                >
                   {isGeneratingVideo ? (
                     <div className="flex flex-col items-center gap-3">
                       <div className="w-10 h-10 border-4 border-accent-cyan/30 border-t-accent-cyan rounded-full animate-spin" />

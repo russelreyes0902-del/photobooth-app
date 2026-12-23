@@ -438,7 +438,7 @@ export function useCamera() {
               hrCtx.restore();
 
               const processedBlob = await new Promise((resolve) => {
-                highResCanvas.toBlob((b) => resolve(b), photoBlob.type || 'image/jpeg', 0.96);
+                highResCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.96);
               });
 
               if (processedBlob) {
@@ -451,13 +451,16 @@ export function useCamera() {
                   dataUrl: processedUrl,
                   width: crop.outputWidth,
                   height: crop.outputHeight,
-                  mimeType: processedBlob.type || 'image/jpeg',
+                  mimeType: 'image/jpeg',
                   captureMethod: 'image-capture-framed',
                   timestamp: Date.now(),
                   cameraLabel: track.label || '',
                 };
               }
             }
+            // Do not return raw uncropped/portrait photoBlob when framing crop was required
+            revokeTrackedUrl(blobUrl);
+            throw new Error('Failed to crop ImageCapture blob to match viewfinder framing; falling back to video frame.');
           }
 
           return {
