@@ -1,21 +1,43 @@
 import { getOptimalVideoMimeType } from './capabilities.js';
 import { calculateTargetBitrate, verifyVideoBlob, getExtensionForVideoMime } from './videoGenerator.js';
-import { calculateViewfinderCrop } from './geometry.js';
+import { calculateViewfinderCrop, resolveCaptureRotationDeg } from './geometry.js';
+
+function isIOSOrIPadOS() {
+  return (
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+  );
+}
 
 export class LiveSessionRecorder {
-  constructor({ videoEl, isMirrored = true, lensZoomScale = 1.0, targetAspectRatio = null, activeFilter = null, width, height }) {
+  constructor({ videoEl, isMirrored = true, lensZoomScale = 1.0, targetAspectRatio = null, captureRotation = 'auto', activeFilter = null, width, height }) {
     this.videoEl = videoEl;
     this.isMirrored = isMirrored;
     this.lensZoomScale = lensZoomScale || 1.0;
     this.targetAspectRatio = targetAspectRatio || null;
+    this.captureRotation = captureRotation ?? 'auto';
     this.activeFilter = activeFilter;
 
-    // Match exact viewfinder-cropped camera photo resolution
-    const camW = videoEl?.videoWidth || 1920;
-    const camH = videoEl?.videoHeight || 1080;
-    const initialCrop = calculateViewfinderCrop(camW, camH, this.lensZoomScale, this.targetAspectRatio);
+    // Match exact upright viewfinder-cropped camera photo resolution
+    const rawW = videoEl?.videoWidth || 1920;
+    const rawH = videoEl?.videoHeight || 1080;
+    const isLandscapeViewport = typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
+    const rotDeg = resolveCaptureRotationDeg({
+      rawWidth: rawW,
+      rawHeight: rawH,
+      isLandscapeViewport,
+      isIOSOrIPadOS: isIOSOrIPadOS(),
+      manualRotation: this.captureRotation,
+    });
+    const uprightW = rotDeg === 90 || rotDeg === 270 ? rawH : rawW;
+    const uprightH = rotDeg === 90 || rotDeg === 270 ? rawW : rawH;
+    const initialCrop = calculateViewfinderCrop(uprightW, uprightH, this.lensZoomScale, this.targetAspectRatio);
     this.width = width || initialCrop.outputWidth;
     this.height = height || initialCrop.outputHeight;
+
+    this.uprightCanvas = document.createElement('canvas');
+    this.uprightCtx = this.uprightCanvas.getContext('2d');
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.width;
@@ -101,8 +123,39 @@ export class LiveSessionRecorder {
       ctx.fillStyle = '#0a0b0e';
       ctx.fillRect(0, 0, w, h);
 
-      // Draw camera video feed matching exact camera photo framing
+      // Draw camera video feed rotated upright & matching exact camera photo framing
       if (this.videoEl && this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0) {
+        const rawW = this.videoEl.videoWidth;
+        const rawH = this.videoEl.videoHeight;
+        const isLandscapeViewport = typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
+        const rotDeg = resolveCaptureRotationDeg({
+          rawWidth: rawW,
+          rawHeight: rawH,
+          isLandscapeViewport,
+          isIOSOrIPadOS: isIOSOrIPadOS(),
+          manualRotation: this.captureRotation,
+        });
+
+        let drawSource = this.videoEl;
+        let sourceW = rawW;
+        let sourceH = rawH;
+
+        if (rotDeg !== 0 && this.uprightCtx) {
+          const swap = rotDeg === 90 || rotDeg === 270;
+          sourceW = swap ? rawH : rawW;
+          sourceH = swap ? rawW : rawH;
+          if (this.uprightCanvas.width !== sourceW || this.uprightCanvas.height !== sourceH) {
+            this.uprightCanvas.width = sourceW;
+            this.uprightCanvas.height = sourceH;
+          }
+          this.uprightCtx.save();
+          this.uprightCtx.translate(sourceW / 2, sourceH / 2);
+          this.uprightCtx.rotate((rotDeg * Math.PI) / 180);
+          this.uprightCtx.drawImage(this.videoEl, -rawW / 2, -rawH / 2, rawW, rawH);
+          this.uprightCtx.restore();
+          drawSource = this.uprightCanvas;
+        }
+
         ctx.save();
         if (this.isMirrored) {
           ctx.translate(w, 0);
@@ -113,13 +166,8 @@ export class LiveSessionRecorder {
           ctx.filter = this.activeFilter.cssFilter;
         }
 
-        const crop = calculateViewfinderCrop(
-          this.videoEl.videoWidth,
-          this.videoEl.videoHeight,
-          this.lensZoomScale,
-          this.targetAspectRatio
-        );
-        ctx.drawImage(this.videoEl, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, w, h);
+        const crop = calculateViewfinderCrop(sourceW, sourceH, this.lensZoomScale, this.targetAspectRatio);
+        ctx.drawImage(drawSource, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, w, h);
         ctx.restore();
 
         // Optional filter tint

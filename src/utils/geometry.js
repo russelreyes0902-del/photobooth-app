@@ -159,6 +159,34 @@ export function resolveViewfinderAspectRatio({
 }
 
 /**
+ * Resolves the rotation angle (0, 90, 180, 270) needed to turn a raw camera
+ * `<video>` frame upright before cropping and mirroring.
+ *
+ * Addresses the iPadOS Safari WebKit quirk where `ctx.drawImage(video)` draws
+ * a portrait sensor buffer rotated 90° sideways (top of head pointing left in
+ * raw unmirrored coordinates) while the device is in landscape mode.
+ */
+export function resolveCaptureRotationDeg({
+  rawWidth = 0,
+  rawHeight = 0,
+  isLandscapeViewport = false,
+  isIOSOrIPadOS = false,
+  manualRotation = 'auto',
+} = {}) {
+  if (manualRotation !== 'auto' && manualRotation !== null && manualRotation !== undefined) {
+    const parsed = Number(manualRotation);
+    if ([0, 90, 180, 270].includes(parsed)) return parsed;
+  }
+
+  // On iPadOS Safari in landscape, portrait raw video frames need +90° CW to sit upright
+  if (isIOSOrIPadOS && isLandscapeViewport && rawWidth > 0 && rawHeight > 0 && rawWidth < rawHeight) {
+    return 90;
+  }
+
+  return 0;
+}
+
+/**
  * Calculates the viewfinder crop rectangle matching what the camera shows on screen.
  * First matches `targetAspectRatio` (the CSS `object-cover` box shown in `<video>`),
  * then applies `lensZoomScale` (e.g., 1.38x in 1x mode, 1.0x in Wide/0.5x mode).

@@ -353,6 +353,31 @@ export default function CameraViewfinder({
               ))}
             </div>
           </div>
+
+          <div>
+            <span className="text-[11px] font-bold uppercase tracking-wider text-rose-400">Capture Rotation</span>
+            <div className="grid grid-cols-5 gap-1 mt-1.5">
+              {[
+                { id: 'auto', label: 'Auto' },
+                { id: 0, label: '0°' },
+                { id: 90, label: '90°' },
+                { id: 180, label: '180°' },
+                { id: 270, label: '270°' },
+              ].map(opt => (
+                <button
+                  key={String(opt.id)}
+                  onClick={() => camera.setCaptureRotation?.(opt.id)}
+                  className={`py-1 rounded-xl font-bold text-[10px] transition-all ${
+                    camera.captureRotation === opt.id
+                      ? 'bg-accent-cyan text-black'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 

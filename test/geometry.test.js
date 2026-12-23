@@ -4,6 +4,7 @@ import {
   calculateCoverCrop,
   calculateViewfinderCrop,
   resolveViewfinderAspectRatio,
+  resolveCaptureRotationDeg,
   generateCutoutSlots,
 } from '../src/utils/geometry.js';
 
@@ -114,6 +115,56 @@ test('iPad Landscape Regression: portrait stream in landscape viewfinder capture
     viewportHeight: 768,
   });
   assert.equal(squeezedAspect, 4 / 3, 'Landscape iPad must enforce 4:3 landscape ratio even if box squeezes');
+});
+
+test('resolveCaptureRotationDeg: rotates portrait raw video frame +90° on iPadOS landscape', () => {
+  // iPadOS Safari in landscape receiving portrait raw sensor dimensions
+  assert.equal(
+    resolveCaptureRotationDeg({
+      rawWidth: 1080,
+      rawHeight: 1920,
+      isLandscapeViewport: true,
+      isIOSOrIPadOS: true,
+      manualRotation: 'auto',
+    }),
+    90
+  );
+
+  // Desktop landscape stream stays 0°
+  assert.equal(
+    resolveCaptureRotationDeg({
+      rawWidth: 1920,
+      rawHeight: 1080,
+      isLandscapeViewport: true,
+      isIOSOrIPadOS: false,
+      manualRotation: 'auto',
+    }),
+    0
+  );
+
+  // iPadOS already delivering landscape raw stream stays 0°
+  assert.equal(
+    resolveCaptureRotationDeg({
+      rawWidth: 1920,
+      rawHeight: 1080,
+      isLandscapeViewport: true,
+      isIOSOrIPadOS: true,
+      manualRotation: 'auto',
+    }),
+    0
+  );
+
+  // Explicit manual override wins
+  assert.equal(
+    resolveCaptureRotationDeg({
+      rawWidth: 1920,
+      rawHeight: 1080,
+      isLandscapeViewport: true,
+      isIOSOrIPadOS: true,
+      manualRotation: 270,
+    }),
+    270
+  );
 });
 
 test('Portrait Phone: landscape stream in portrait viewfinder captures PORTRAIT output', () => {

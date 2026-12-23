@@ -1,10 +1,45 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { playCountdownBeep, playShutterSound } from '../utils/audio.js';
 import { LiveSessionRecorder } from '../utils/liveSessionRecorder.js';
-import { calculateViewfinderCrop, resolveViewfinderAspectRatio } from '../utils/geometry.js';
+import {
+  calculateViewfinderCrop,
+  resolveViewfinderAspectRatio,
+  resolveCaptureRotationDeg,
+} from '../utils/geometry.js';
 import { detectCapabilities } from '../utils/capabilities.js';
 import { CaptureSessionController } from '../utils/captureSession.js';
 import { createTrackedObjectUrl, revokeTrackedUrl } from '../utils/mediaManager.js';
+
+const CAPTURE_ROTATION_KEY = 'retrobooth_capture_rotation';
+
+function isIOSOrIPadOS() {
+  return (
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+  );
+}
+
+function renderVideoToUprightCanvas(video, rotationDeg) {
+  const vw = video.videoWidth || 1920;
+  const vh = video.videoHeight || 1080;
+  const norm = ((Number(rotationDeg) || 0) % 360 + 360) % 360;
+  if (norm === 0) {
+    return { source: video, width: vw, height: vh };
+  }
+  const swap = norm === 90 || norm === 270;
+  const outW = swap ? vh : vw;
+  const outH = swap ? vw : vh;
+  const tmp = document.createElement('canvas');
+  tmp.width = outW;
+  tmp.height = outH;
+  const tctx = tmp.getContext('2d');
+  if (!tctx) return { source: video, width: vw, height: vh };
+  tctx.translate(outW / 2, outH / 2);
+  tctx.rotate((norm * Math.PI) / 180);
+  tctx.drawImage(video, -vw / 2, -vh / 2, vw, vh);
+  return { source: tmp, width: outW, height: outH };
+}
 
 export function useCamera() {
   const videoRef = useRef(null);
@@ -23,9 +58,26 @@ export function useCamera() {
   const [hasNativeZoomSupport, setHasNativeZoomSupport] = useState(false);
   const [ultraWideDeviceId, setUltraWideDeviceId] = useState(null);
 
-  // Quality profile
+  // Quality profile & iPad orientation compensation
   const [captureQuality, setCaptureQuality] = useState('high'); // 'auto' | 'high' | 'max'
   const [activeResolution, setActiveResolution] = useState(null); // { width, height }
+  const [captureRotation, setCaptureRotationState] = useState(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(CAPTURE_ROTATION_KEY) : null;
+      if (saved === '0' || saved === '90' || saved === '180' || saved === '270') return Number(saved);
+    } catch (e) {}
+    return 'auto';
+  });
+
+  const setCaptureRotation = useCallback((val) => {
+    const next = val === 'auto' ? 'auto' : Number(val);
+    setCaptureRotationState(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(CAPTURE_ROTATION_KEY, String(next));
+      }
+    } catch (e) {}
+  }, []);
 
   // Lifecycle & Error states
   const [isLoading, setIsLoading] = useState(true);
@@ -481,14 +533,25 @@ export function useCamera() {
       }
     }
 
-    // PATH 2: Native-resolution Canvas Frame Grab matched to Viewfinder Aspect Ratio
+    // PATH 2: Native-resolution Canvas Frame Grab rotated upright & matched to Viewfinder Aspect Ratio
     try {
       if (!video) return null;
-      const vw = video.videoWidth || 1920;
-      const vh = video.videoHeight || 1080;
-      if (vw <= 0 || vh <= 0) return null;
+      const rawW = video.videoWidth || 1920;
+      const rawH = video.videoHeight || 1080;
+      if (rawW <= 0 || rawH <= 0) return null;
 
-      const crop = calculateViewfinderCrop(vw, vh, lensZoomScale, targetAspectRatio);
+      const isLandscapeViewport =
+        typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
+      const rotationDeg = resolveCaptureRotationDeg({
+        rawWidth: rawW,
+        rawHeight: rawH,
+        isLandscapeViewport,
+        isIOSOrIPadOS: isIOSOrIPadOS(),
+        manualRotation: captureRotation,
+      });
+
+      const upright = renderVideoToUprightCanvas(video, rotationDeg);
+      const crop = calculateViewfinderCrop(upright.width, upright.height, lensZoomScale, targetAspectRatio);
 
       const canvas = document.createElement('canvas');
       canvas.width = crop.outputWidth;
@@ -502,7 +565,7 @@ export function useCamera() {
         ctx.scale(-1, 1);
       }
 
-      ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(upright.source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, canvas.width, canvas.height);
       ctx.restore();
 
       const blob = await new Promise((resolve) => {
@@ -520,7 +583,7 @@ export function useCamera() {
         width: canvas.width,
         height: canvas.height,
         mimeType: 'image/jpeg',
-        captureMethod: 'canvas-frame',
+        captureMethod: rotationDeg ? `canvas-frame-r${rotationDeg}` : 'canvas-frame',
         timestamp: Date.now(),
         cameraLabel: track?.label || '',
       };
@@ -528,7 +591,7 @@ export function useCamera() {
       console.error('Safe capturePhoto caught error:', err);
       return null;
     }
-  }, [isMirrored, lensZoomScale]);
+  }, [isMirrored, lensZoomScale, captureRotation]);
 
   // Backward compatibility alias for capturePhoto
   const grabFrame = capturePhoto;
@@ -637,6 +700,7 @@ export function useCamera() {
           isMirrored,
           lensZoomScale,
           targetAspectRatio,
+          captureRotation,
           activeFilter: activeFilterObj,
         });
         activeLiveRecorderRef.current = liveRecorder;
@@ -794,6 +858,8 @@ export function useCamera() {
     activeResolution,
     captureQuality,
     setCaptureQuality,
+    captureRotation,
+    setCaptureRotation,
     isLoading,
     hasPermission,
     errorDetails,
